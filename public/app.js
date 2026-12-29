@@ -472,14 +472,27 @@ function renderStatusUI() {
     el.navSpotify.dataset.state = 'warn'
     setText(el.navSpotify.lastElementChild, 'SP: Kedaluwarsa')
     setText(el.heroLedgerSp, 'Token kedaluwarsa')
-  } else if (sp.connected) {
+  } // Header status chip Spotify
+  if (sp.connected) {
     el.navSpotify.dataset.state = 'ok'
     setText(el.navSpotify.lastElementChild, 'SP: Terhubung')
     setText(el.heroLedgerSp, 'Terhubung (OAuth)')
-  } else {
+  } else if (sp.publicSearchReady) {
+    el.navSpotify.dataset.state = 'ok'
+    setText(el.navSpotify.lastElementChild, 'SP: Publik')
+    setText(el.heroLedgerSp, 'Katalog publik aktif')
+  } else if (sp.tokenExpired) {
+    el.navSpotify.dataset.state = 'warn'
+    setText(el.navSpotify.lastElementChild, 'SP: Kedaluwarsa')
+    setText(el.heroLedgerSp, 'Token kedaluwarsa')
+  } else if (sp.oauthConfigured) {
     el.navSpotify.dataset.state = 'warn'
     setText(el.navSpotify.lastElementChild, 'SP: Perlu Masuk')
     setText(el.heroLedgerSp, 'Siap OAuth')
+  } else {
+    el.navSpotify.dataset.state = 'off'
+    setText(el.navSpotify.lastElementChild, 'SP: Belum Diatur')
+    setText(el.heroLedgerSp, 'Belum diatur')
   }
 
   if (!yt.configured) {
@@ -497,26 +510,8 @@ function renderStatusUI() {
   el.btnConnectSpotify.hidden = true
   el.btnDisconnectSpotify.hidden = true
 
-  if (!sp.configured) {
-    setText(el.spCardState, 'BELUM DIKONFIGURASI')
-    const p = document.createElement('p')
-    p.textContent =
-      'Isi environment variable berikut di .env (lokal) atau Vercel Environment Variables lalu lakukan redeploy.'
-    const kv = document.createElement('div')
-    kv.className = 'status-kv'
-    kv.textContent = `Variabel kosong: ${sp.missingEnv.join(', ')}\nRedirect URI diharapkan: ${sp.redirectUri}`
-    el.spCardBody.append(p, kv)
-    appendCopyRedirectButton(el.spCardBody, sp.redirectUri)
-  } else if (sp.tokenExpired) {
-    setText(el.spCardState, 'TOKEN KEDALUWARSA')
-    const p = document.createElement('p')
-    p.textContent =
-      'Sesi Spotify berakhir atau izin dicabut. Hubungkan ulang akun Anda untuk mencari kembali.'
-    el.spCardBody.appendChild(p)
-    el.btnConnectSpotify.hidden = false
-    setText(el.btnConnectSpotify, 'Hubungkan Ulang Spotify')
-  } else if (sp.connected) {
-    setText(el.spCardState, 'TERHUBUNG')
+  if (sp.connected) {
+    setText(el.spCardState, 'TERHUBUNG (OAUTH)')
     const profile = sp.profile || {}
     const tier =
       profile.product === 'premium'
@@ -530,11 +525,56 @@ function renderStatusUI() {
     p2.textContent = `Scope aktif: ${sp.scopes.join(', ')}. Token disimpan terenkripsi di cookie HttpOnly; pemutaran memakai Embed resmi atau tautan aplikasi Spotify.`
     el.spCardBody.append(p, p2)
     el.btnDisconnectSpotify.hidden = false
+  } else if (sp.publicSearchReady) {
+    setText(
+      el.spCardState,
+      sp.tokenExpired ? 'PUBLIK (OAUTH KEDALUWARSA)' : 'PUBLIK SIAP',
+    )
+    const p = document.createElement('p')
+    p.textContent = `Pencarian katalog publik aktif melalui Client Credentials Flow di sisi server${sp.market ? ` (wilayah: ${sp.market})` : ''} — pengunjung dapat langsung mencari tanpa login.`
+    el.spCardBody.appendChild(p)
+    if (sp.tokenExpired) {
+      const pExp = document.createElement('p')
+      pExp.textContent =
+        'Sesi OAuth pribadi Anda sebelumnya telah berakhir. Pencarian publik tetap berjalan, atau hubungkan ulang untuk memakai profil akun Anda.'
+      el.spCardBody.appendChild(pExp)
+    }
+    if (sp.oauthConfigured) {
+      const pOpt = document.createElement('p')
+      pOpt.textContent =
+        'Opsional: login OAuth tersedia untuk menampilkan nama akun, wilayah, dan status paket Spotify Anda.'
+      el.spCardBody.appendChild(pOpt)
+      el.btnConnectSpotify.hidden = false
+      setText(
+        el.btnConnectSpotify,
+        sp.tokenExpired
+          ? 'Hubungkan Ulang Spotify'
+          : 'Hubungkan Spotify (Opsional)',
+      )
+    }
+  } else if (!sp.oauthConfigured) {
+    setText(el.spCardState, 'BELUM DIKONFIGURASI')
+    const p = document.createElement('p')
+    p.textContent =
+      'Isi SPOTIFY_CLIENT_ID & SPOTIFY_CLIENT_SECRET untuk mode publik, atau lengkapi SESSION_SECRET & Redirect URI untuk OAuth.'
+    const kv = document.createElement('div')
+    kv.className = 'status-kv'
+    kv.textContent = `Variabel kosong (OAuth): ${(sp.oauthMissingEnv || sp.missingEnv).join(', ')}\nRedirect URI diharapkan: ${sp.redirectUri}`
+    el.spCardBody.append(p, kv)
+    appendCopyRedirectButton(el.spCardBody, sp.redirectUri)
+  } else if (sp.tokenExpired) {
+    setText(el.spCardState, 'TOKEN KEDALUWARSA')
+    const p = document.createElement('p')
+    p.textContent =
+      'Sesi Spotify berakhir atau izin dicabut. Hubungkan ulang akun Anda untuk mencari kembali.'
+    el.spCardBody.appendChild(p)
+    el.btnConnectSpotify.hidden = false
+    setText(el.btnConnectSpotify, 'Hubungkan Ulang Spotify')
   } else {
     setText(el.spCardState, 'SIAP OAUTH')
     const p = document.createElement('p')
     p.textContent =
-      'Kredensial server terdeteksi. Hubungkan akun Spotify Anda lewat alur OAuth resmi untuk mengaktifkan pencarian katalog.'
+      'Mode pencarian publik dinonaktifkan. Hubungkan akun Spotify Anda lewat alur OAuth resmi untuk mengaktifkan pencarian katalog.'
     const kv = document.createElement('div')
     kv.className = 'status-kv'
     kv.textContent = `Redirect URI: ${sp.redirectUri}\nScope minimal: ${sp.scopes.join(', ')}`
@@ -970,20 +1010,61 @@ function showSourceReadinessState() {
   }
 
   if (state.source === 'spotify') {
+    const sp = state.status && state.status.spotify
+    if (sp && sp.connected) {
+      updateResultsHeader(
+        'Pencarian Spotify Web API',
+        'SPOTIFY · OAUTH',
+        'badge-spotify',
+        0,
+      )
+      showStatePanel({
+        tone: 'info',
+        title: 'Siap mencari di Spotify Web API (OAuth)',
+        message:
+          'Ketik minimal 2 karakter atau klik salah satu saran kata kunci di atas.',
+      })
+      return
+    }
+    if (sp && sp.publicSearchReady) {
+      updateResultsHeader(
+        'Pencarian Spotify Web API',
+        'SPOTIFY · PUBLIK',
+        'badge-spotify',
+        0,
+      )
+      showStatePanel({
+        tone: 'info',
+        title: 'Siap mencari katalog publik Spotify',
+        message:
+          'Berjalan via Client Credentials Flow di server tanpa mewajibkan login. Ketik minimal 2 karakter untuk mulai mencari.',
+        actions: sp.oauthConfigured
+          ? [
+              {
+                label: sp.tokenExpired
+                  ? 'Hubungkan Ulang OAuth'
+                  : 'Login OAuth (Opsional)',
+                primary: false,
+                href: '/auth/spotify/login',
+              },
+            ]
+          : [],
+      })
+      return
+    }
     updateResultsHeader(
       'Pencarian Spotify Web API',
       'SPOTIFY API',
       'badge-spotify',
       0,
     )
-    const sp = state.status && state.status.spotify
-    if (sp && !sp.configured) {
+    if (sp && !sp.oauthConfigured) {
       showStatePanel({
         tone: 'warn',
         title: 'Integrasi Spotify belum dikonfigurasi',
         message:
           'Isi variabel lingkungan berikut di .env atau Vercel Environment Variables lalu lakukan redeploy.',
-        envVars: sp.missingEnv,
+        envVars: sp.credentialsMissingEnv || sp.missingEnv,
         actions: [
           {
             label: 'Lihat Contoh Demo Lokal',
@@ -1010,32 +1091,23 @@ function showSourceReadinessState() {
       })
       return
     }
-    if (sp && !sp.connected) {
-      showStatePanel({
-        tone: 'info',
-        title: 'Hubungkan akun Spotify terlebih dahulu',
-        message:
-          'Pencarian Spotify Web API dijalankan lewat sesi OAuth backend (scope minimal: user-read-private).',
-        actions: [
-          {
-            label: 'Hubungkan Spotify',
-            primary: true,
-            href: '/auth/spotify/login',
-          },
-          {
-            label: 'Lihat Demo Lokal',
-            primary: false,
-            onClick: () => setSource('demo', true),
-          },
-        ],
-      })
-      return
-    }
     showStatePanel({
       tone: 'info',
-      title: 'Siap mencari di Spotify Web API',
+      title: 'Hubungkan akun Spotify terlebih dahulu',
       message:
-        'Ketik minimal 2 karakter atau klik salah satu saran kata kunci di atas.',
+        'Mode pencarian publik dinonaktifkan. Pencarian Spotify Web API memerlukan sesi OAuth backend.',
+      actions: [
+        {
+          label: 'Hubungkan Spotify',
+          primary: true,
+          href: '/auth/spotify/login',
+        },
+        {
+          label: 'Lihat Demo Lokal',
+          primary: false,
+          onClick: () => setSource('demo', true),
+        },
+      ],
     })
     return
   }
