@@ -1,0 +1,393 @@
+<!doctype html>
+<html lang="id">
+
+   <head>
+      <meta charset="utf-8">
+      <meta name="viewport" content="width=device-width, initial-scale=1">
+      <title>SpotYou — Indeks Penemuan &amp; Meja Dengar Terbuka</title>
+      <meta name="description"
+         content="Antarmuka editorial lokal untuk menemukan musik lewat API resmi Spotify dan YouTube tanpa menyatukan audio secara artifisial.">
+      <link rel="preconnect" href="https://fonts.googleapis.com">
+      <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+      <link
+         href="https://fonts.googleapis.com/css2?family=Fraunces:ital,opsz,wght@0,9..144,400;0,9..144,600;1,9..144,400&family=IBM+Plex+Mono:wght@400;500&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
+         rel="stylesheet">
+      <link rel="stylesheet" href="/styles.css">
+   </head>
+
+   <body>
+      <a class="skip-link" href="#main-content">Lewati ke konten utama</a>
+
+      <div id="offline-banner" class="offline-banner" role="status" aria-live="assertive" hidden>
+         <span class="mono-tag">OFFLINE</span>
+         <span>Koneksi internet terputus. Pencarian langsung Spotify/YouTube ditangguhkan; Anda masih dapat meninjau
+            Mode Demo Lokal.</span>
+      </div>
+
+      <header class="masthead">
+         <div class="container masthead-inner">
+            <a class="brand" href="#beranda" aria-label="SpotYou — kembali ke beranda">
+               <svg class="brand-mark" width="28" height="28" viewBox="0 0 28 28" aria-hidden="true">
+                  <rect x="1.5" y="1.5" width="25" height="25" fill="none" stroke="currentColor" stroke-width="1.5" />
+                  <circle cx="14" cy="14" r="7.5" fill="none" stroke="currentColor" stroke-width="1.5" />
+                  <path d="M14 2V26M2 14H26" stroke="currentColor" stroke-width="1" opacity="0.45" />
+                  <circle cx="14" cy="14" r="2.2" fill="currentColor" />
+               </svg>
+               <span class="brand-word">SpotYou</span>
+            </a>
+
+            <nav class="main-nav" aria-label="Navigasi utama">
+               <a href="#pencarian">Indeks Cari</a>
+               <a href="#status-batasan">Status &amp; Batasan</a>
+            </nav>
+
+            <div class="nav-status" aria-label="Ringkasan koneksi layanan">
+               <a href="#status-batasan" class="status-chip" id="nav-status-spotify" data-state="checking">
+                  <span class="status-dot" aria-hidden="true"></span>
+                  <span>SP: Memeriksa</span>
+               </a>
+               <a href="#status-batasan" class="status-chip" id="nav-status-youtube" data-state="checking">
+                  <span class="status-dot" aria-hidden="true"></span>
+                  <span>YT: Memeriksa</span>
+               </a>
+            </div>
+         </div>
+      </header>
+
+      <main id="main-content">
+         <section id="beranda" class="hero container" aria-labelledby="hero-title">
+            <div class="hero-copy">
+               <p class="eyebrow">EDISI 01 · MEJA DENGAR INDEPENDEN</p>
+               <h1 id="hero-title" class="hero-title">
+                  Dua katalog resmi,<br>
+                  <em>satu meja dengar.</em>
+               </h1>
+               <p class="hero-lede">
+                  Telusuri metadata Spotify Web API dan video musik YouTube Data API dalam satu ruang editorial yang
+                  tenang. Setiap pemutaran tetap dijalankan di komponen resmi masing-masing layanan—jujur tanpa klaim
+                  penyatuan audio yang tidak didukung API.
+               </p>
+               <div class="hero-actions">
+                  <button type="button" class="btn btn-primary" id="btn-jump-search">Mulai Telusuri</button>
+                  <button type="button" class="btn btn-quiet" id="btn-hero-demo">Lihat Demo Lokal</button>
+               </div>
+               <p class="hero-disclaimer">
+                  Proyek independen—bukan produk resmi Spotify maupun YouTube Music. Tidak mengunduh atau menghosting
+                  ulang audio.
+               </p>
+            </div>
+
+            <aside class="hero-showcase" aria-label="Ringkasan arsitektur katalog">
+               <div class="showcase-card">
+                  <div class="showcase-art" id="hero-featured-art" aria-hidden="true"></div>
+                  <div class="showcase-caption">
+                     <span class="mono-tag">SAMPUL GENERATIF LOKAL</span>
+                     <p class="showcase-note">Tanpa aset eksternal berhak cipta; sampul SVG digambar langsung di
+                        browser.</p>
+                  </div>
+                  <dl class="showcase-ledger">
+                     <div class="ledger-row">
+                        <dt>Spotify Web API</dt>
+                        <dd id="hero-ledger-spotify">Memeriksa…</dd>
+                     </div>
+                     <div class="ledger-row">
+                        <dt>YouTube Data API v3</dt>
+                        <dd id="hero-ledger-youtube">Memeriksa…</dd>
+                     </div>
+                     <div class="ledger-row">
+                        <dt>Pemutaran</dt>
+                        <dd>IFrame resmi terpisah</dd>
+                     </div>
+                  </dl>
+                  <button type="button" class="btn btn-outline-full" id="btn-hero-connect">Periksa Pengaturan &amp;
+                     OAuth</button>
+               </div>
+            </aside>
+         </section>
+
+         <section id="pencarian" class="discovery container" aria-labelledby="discovery-heading">
+            <div class="section-head">
+               <div>
+                  <p class="eyebrow">01 / PENCARIAN SUMBER</p>
+                  <h2 id="discovery-heading" class="section-title">Pilih katalog, ketik kata kunci</h2>
+               </div>
+
+               <div class="source-tabs" role="tablist" aria-label="Pilih sumber katalog musik">
+                  <button type="button" role="tab" id="tab-demo" aria-selected="true" aria-controls="results-region"
+                     data-source="demo" class="tab-btn">
+                     Demo Lokal
+                  </button>
+                  <button type="button" role="tab" id="tab-spotify" aria-selected="false" aria-controls="results-region"
+                     data-source="spotify" class="tab-btn">
+                     Spotify API
+                  </button>
+                  <button type="button" role="tab" id="tab-youtube" aria-selected="false" aria-controls="results-region"
+                     data-source="youtube" class="tab-btn">
+                     YouTube API
+                  </button>
+               </div>
+            </div>
+
+            <form id="search-form" class="search-bar" novalidate>
+               <label class="sr-only" for="search-input">Kata kunci lagu, album, artis, atau video musik</label>
+               <div class="search-field-wrap">
+                  <svg class="search-icon" width="18" height="18" viewBox="0 0 24 24" aria-hidden="true">
+                     <circle cx="11" cy="11" r="7" fill="none" stroke="currentColor" stroke-width="1.8" />
+                     <path d="M16.2 16.2L21 21" stroke="currentColor" stroke-width="1.8" stroke-linecap="square" />
+                  </svg>
+                  <input id="search-input" name="q" type="search" minlength="2" maxlength="100" autocomplete="off"
+                     placeholder="Cari judul lagu, artis, atau suasana (mis. Jazz, Ambient, Folk)…"
+                     aria-describedby="search-error">
+               </div>
+
+               <div class="search-filter-group">
+                  <div id="demo-filter-wrap" class="filter-wrap">
+                     <label for="filter-demo-source" class="filter-label">Label</label>
+                     <select id="filter-demo-source" class="filter-select">
+                        <option value="all">Semua Demo</option>
+                        <option value="spotify">Contoh Spotify</option>
+                        <option value="youtube">Contoh YouTube</option>
+                     </select>
+                  </div>
+
+                  <div id="spotify-filter-wrap" class="filter-wrap" hidden>
+                     <label for="filter-spotify-type" class="filter-label">Tipe</label>
+                     <select id="filter-spotify-type" class="filter-select">
+                        <option value="track">Lagu</option>
+                        <option value="album">Album</option>
+                        <option value="artist">Artis</option>
+                     </select>
+                  </div>
+
+                  <div id="youtube-filter-wrap" class="filter-wrap" hidden>
+                     <label class="checkbox-label" for="filter-youtube-music">
+                        <input id="filter-youtube-music" type="checkbox" checked>
+                        <span>Kategori Musik saja</span>
+                     </label>
+                  </div>
+               </div>
+
+               <button type="submit" class="btn btn-primary" id="search-submit">Telusuri</button>
+            </form>
+
+            <p id="search-error" class="form-error" role="alert" hidden></p>
+
+            <div class="quick-chips" id="quick-chips" aria-label="Saran kata kunci cepat">
+               <span class="mono-tag">COBA:</span>
+               <button type="button" class="chip-btn" data-query="Jazz">Jazz</button>
+               <button type="button" class="chip-btn" data-query="Ambient">Ambient</button>
+               <button type="button" class="chip-btn" data-query="Indie Folk">Indie Folk</button>
+               <button type="button" class="chip-btn" data-query="City Pop">City Pop</button>
+               <button type="button" class="chip-btn" data-query="Nusantara">Nusantara</button>
+            </div>
+
+            <div id="results-region" class="results-region" role="tabpanel" aria-live="polite" aria-busy="false">
+               <div class="results-meta-bar">
+                  <div class="results-meta-left">
+                     <h3 id="results-heading" class="results-heading">Kurasi Contoh Lokal</h3>
+                     <span id="results-mode-badge" class="source-badge badge-demo">DATA DEMO LOKAL</span>
+                  </div>
+                  <p id="results-count" class="mono-count">0 entri</p>
+               </div>
+
+               <div id="state-panel" class="state-panel" hidden></div>
+               <div id="results-grid" class="results-grid"></div>
+            </div>
+         </section>
+
+         <section id="status-batasan" class="status-section container" aria-labelledby="status-heading">
+            <div class="section-head">
+               <div>
+                  <p class="eyebrow">02 / TRANSPARANSI TEKNIS</p>
+                  <h2 id="status-heading" class="section-title">Status koneksi &amp; batasan resmi</h2>
+               </div>
+               <button type="button" class="btn btn-quiet" id="btn-refresh-status">Muat Ulang Status</button>
+            </div>
+
+            <div class="status-grid">
+               <article class="status-card" aria-labelledby="sp-card-title">
+                  <div class="status-card-top">
+                     <span class="source-badge badge-spotify">SPOTIFY WEB API</span>
+                     <span class="mono-tag" id="sp-card-state">MEMERIKSA</span>
+                  </div>
+                  <h3 id="sp-card-title">OAuth Resmi &amp; Katalog Metadata</h3>
+                  <div id="status-spotify-card" class="status-card-body"></div>
+                  <div class="status-card-actions">
+                     <a class="btn btn-primary" id="btn-connect-spotify" href="/auth/spotify/login" hidden>Hubungkan
+                        Spotify</a>
+                     <button type="button" class="btn btn-quiet" id="btn-disconnect-spotify" hidden>Putuskan
+                        Sesi</button>
+                  </div>
+               </article>
+
+               <article class="status-card" aria-labelledby="yt-card-title">
+                  <div class="status-card-top">
+                     <span class="source-badge badge-youtube">YOUTUBE DATA API v3</span>
+                     <span class="mono-tag" id="yt-card-state">MEMERIKSA</span>
+                  </div>
+                  <h3 id="yt-card-title">Pencarian Video Musik &amp; IFrame Resmi</h3>
+                  <div id="status-youtube-card" class="status-card-body"></div>
+               </article>
+            </div>
+
+            <div class="honesty-strip">
+               <div>
+                  <h3 class="honesty-title">Hal yang sengaja tidak dilakukan SpotYou</h3>
+                  <ul class="honesty-list">
+                     <li>Tidak menggabungkan audio Spotify dan YouTube ke satu antrean atau satu <em>progress bar</em>
+                        palsu.</li>
+                     <li>Tidak menyimpan <code>client_secret</code>, <code>access_token</code>,
+                        <code>refresh_token</code>, atau API key di kode frontend.
+                     </li>
+                     <li>Tidak memakai API tidak resmi YouTube Music, <em>scraping</em>, ataupun melewati batas DRM,
+                        wilayah, atau langganan Premium.</li>
+                  </ul>
+               </div>
+               <div>
+                  <h3 class="honesty-title">Konfigurasi lokal cepat</h3>
+                  <p class="honesty-copy">
+                     Salin <code>.env.example</code> menjadi <code>.env</code>, isi kredensial resmi Anda, lalu jalankan
+                     ulang <code>npm start</code>.
+                     Pastikan membuka situs lewat <code>http://127.0.0.1:3000</code> agar cookie sesi cocok dengan
+                     <code>SPOTIFY_REDIRECT_URI</code>.
+                  </p>
+               </div>
+            </div>
+         </section>
+      </main>
+
+      <footer class="site-footer container">
+         <p>SpotYou — Proyek referensi lokal (HTML, CSS, JS, Node.js &amp; Express).</p>
+         <p class="mono-tag">BUKAN SPOTIFY · BUKAN YOUTUBE MUSIC</p>
+      </footer>
+
+      <!-- Konsol Pemutar Dua Dek Terpisah -->
+      <aside id="deck-bar" class="deck-bar" aria-label="Konsol pemutar resmi terpisah">
+         <div class="deck-handle">
+            <div class="deck-summary">
+               <span class="mono-tag deck-label">KONSOL DENGAR</span>
+               <strong id="deck-summary-title" class="deck-summary-title">Siaga — belum ada pemutar aktif</strong>
+               <span id="deck-summary-meta" class="deck-summary-meta">YouTube IFrame &amp; Spotify Embed beroperasi
+                  terpisah</span>
+            </div>
+            <button type="button" class="btn-deck-toggle" id="btn-toggle-deck" aria-expanded="false"
+               aria-controls="deck-body">
+               Buka Dek
+            </button>
+         </div>
+
+         <div id="deck-body" class="deck-body" hidden>
+            <div class="deck-grid">
+               <!-- Dek A: YouTube Resmi -->
+               <section class="deck-slot" aria-labelledby="dek-a-title">
+                  <div class="deck-slot-head">
+                     <div>
+                        <span class="mono-tag">DEK A · PEMUTAR RESMI</span>
+                        <h2 id="dek-a-title">YouTube IFrame Player API</h2>
+                     </div>
+                     <span id="yt-deck-status" class="mono-tag deck-state-pill">SIAGA</span>
+                  </div>
+
+                  <div class="yt-stage">
+                     <div id="yt-empty-state" class="deck-empty">
+                        <p>Pilih hasil pencarian <strong>YouTube API</strong> untuk memuat pemutar resmi di sini.</p>
+                        <p class="deck-fineprint">Mode privasi ditingkatkan (<code>youtube-nocookie.com</code>). Audio
+                           hanya mengalir langsung dari server YouTube.</p>
+                     </div>
+                     <div id="yt-player-host" class="yt-player-host" hidden></div>
+                  </div>
+
+                  <div id="yt-controls-wrap" class="yt-controls" hidden>
+                     <div class="yt-now">
+                        <strong id="yt-deck-title">-</strong>
+                        <span id="yt-deck-channel">-</span>
+                     </div>
+                     <div class="yt-seek-row">
+                        <span id="yt-time-current" class="mono-time">0:00</span>
+                        <label class="sr-only" for="yt-seek">Posisi putar YouTube</label>
+                        <input id="yt-seek" type="range" min="0" max="100" value="0" step="1">
+                        <span id="yt-time-total" class="mono-time">0:00</span>
+                     </div>
+                     <div class="yt-btn-row">
+                        <button type="button" class="deck-ctrl-btn" id="yt-btn-play">Putar</button>
+                        <button type="button" class="deck-ctrl-btn" id="yt-btn-mute">Bisukan</button>
+                        <label class="yt-vol-label" for="yt-volume">
+                           <span>Vol</span>
+                           <input id="yt-volume" type="range" min="0" max="100" value="80" step="5">
+                        </label>
+                        <a id="yt-external-link" class="deck-ext-link" href="#" target="_blank"
+                           rel="noopener noreferrer">Tonton di YouTube ↗</a>
+                     </div>
+                     <p id="yt-deck-notice" class="deck-fineprint" role="status"></p>
+                  </div>
+               </section>
+
+               <!-- Dek B: Spotify Resmi -->
+               <section class="deck-slot" aria-labelledby="dek-b-title">
+                  <div class="deck-slot-head">
+                     <div>
+                        <span class="mono-tag">DEK B · WADAH EMBED RESMI</span>
+                        <h2 id="dek-b-title">Spotify Embed</h2>
+                     </div>
+                     <button type="button" class="deck-ctrl-btn" id="sp-btn-clear" hidden>Tutup Embed</button>
+                  </div>
+
+                  <div class="sp-stage">
+                     <div id="sp-empty-state" class="deck-empty">
+                        <p>Pilih hasil pencarian <strong>Spotify API</strong> lalu klik <em>Pratinjau Embed</em> untuk
+                           menampilkan widget resmi Spotify.</p>
+                        <p class="deck-fineprint">Tidak ada token OAuth dikirim ke browser. Umumnya hanya memutar
+                           cuplikan singkat kecuali Anda masuk ke akun Spotify yang memenuhi syarat.</p>
+                     </div>
+                     <div id="sp-embed-wrap" class="sp-embed-wrap" hidden>
+                        <iframe id="sp-embed-frame" title="Wadah embed resmi Spotify" src="about:blank" width="100%"
+                           height="152"
+                           allow="autoplay; clipboard-write; encrypted-media; fullscreen; picture-in-picture"
+                           loading="lazy"></iframe>
+                        <div class="sp-meta-row">
+                           <div>
+                              <strong id="sp-deck-title">-</strong>
+                              <span id="sp-deck-subtitle">-</span>
+                           </div>
+                           <a id="sp-external-link" class="deck-ext-link" href="#" target="_blank"
+                              rel="noopener noreferrer">Buka di Spotify ↗</a>
+                        </div>
+                        <p class="deck-fineprint">Audio Spotify diatur langsung oleh widget resmi Spotify dan tidak
+                           disinkronkan dengan Dek A.</p>
+                     </div>
+                  </div>
+               </section>
+            </div>
+         </div>
+      </aside>
+
+      <!-- Dialog informasi untuk item Demo Lokal -->
+      <dialog id="demo-modal" class="demo-modal" aria-labelledby="demo-modal-title">
+         <div class="demo-modal-inner">
+            <div class="demo-modal-head">
+               <span class="source-badge badge-demo">DATA DEMO LOKAL</span>
+               <button type="button" class="btn-modal-close" id="demo-modal-close"
+                  aria-label="Tutup dialog">Tutup</button>
+            </div>
+            <div class="demo-modal-grid">
+               <div id="demo-modal-art" class="demo-modal-art" aria-hidden="true"></div>
+               <div>
+                  <h2 id="demo-modal-title" class="demo-modal-title">Judul Sampel</h2>
+                  <p id="demo-modal-subtitle" class="demo-modal-subtitle"></p>
+                  <p id="demo-modal-meta" class="mono-tag"></p>
+                  <p id="demo-modal-desc" class="demo-modal-desc"></p>
+                  <p class="demo-modal-note">
+                     Ini adalah entri fiktif lokal untuk menguji tata letak, hierarki tipografi, dan alur antarmuka
+                     tanpa kredensial API. Tidak ada audio atau ID platform nyata yang diputar dari sampel ini.
+                  </p>
+               </div>
+            </div>
+         </div>
+      </dialog>
+
+      <div id="toast-region" class="toast-region" aria-live="polite" aria-atomic="true"></div>
+
+      <script src="/app.js" defer></script>
+   </body>
+
+</html>

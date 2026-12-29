@@ -1,0 +1,1156 @@
+'use strict'
+
+const IS_VERCEL = process.env.VERCEL === '1'
+if (!IS_VERCEL) {
+  require('dotenv').config()
+}
+
+const express = require('express')
+const path = require('node:path')
+const crypto = require('node:crypto')
+
+const app = express()
+app.disable('x-powered-by')
+app.set('trust proxy', 1)
+
+// ---------------------------------------------------------------------------
+// Konfigurasi & validasi environment variable
+// ---------------------------------------------------------------------------
+const HOST = (process.env.HOST || '127.0.0.1').trim()
+const parsedPort = Number.parseInt(process.env.PORT || '3000', 10)
+const PORT =
+  Number.isInteger(parsedPort) && parsedPort > 0 && parsedPort <= 65535
+    ? parsedPort
+    : 3000
+
+const SPOTIFY_CLIENT_ID = (process.env.SPOTIFY_CLIENT_ID || '').trim()
+const SPOTIFY_CLIENT_SECRET = (process.env.SPOTIFY_CLIENT_SECRET || '').trim()
+const SPOTIFY_MARKET = (process.env.SPOTIFY_MARKET || '').trim().toUpperCase()
+const YOUTUBE_API_KEY = (process.env.YOUTUBE_API_KEY || '').trim()
+const RAW_SESSION_SECRET = (process.env.SESSION_SECRET || '').trim()
+
+// Untuk tes lokal tanpa SESSION_SECRET, buat kunci sementara di memori.
+// Di Vercel, SESSION_SECRET wajib diisi agar cookie bisa dibaca lintas instance serverless.
+const LOCAL_FALLBACK_SECRET = !IS_VERCEL
+  ? crypto.randomBytes(32).toString('hex')
+  : ''
+
+function isRealEnvValue(val) {
+  if (!val) return false
+  const lower = val.toLowerCase()
+  return !(
+    lower.startsWith('isi_dengan_') ||
+    lower.startsWith('your_') ||
+    lower.includes('placeholder') ||
+    lower.includes('changeme')
+  )
+}
+
+function getSessionEncryptionKey() {
+  const secret = isRealEnvValue(RAW_SESSION_SECRET)
+    ? RAW_SESSION_SECRET
+    : LOCAL_FALLBACK_SECRET
+  if (!secret) return null
+  return crypto.createHash('sha256').update(secret).digest()
+}
+
+function resolveAppOrigin() {
+  const configured = (process.env.APP_ORIGIN || '').trim()
+  if (isRealEnvValue(configured)) {
+    try {
+      return new URL(configured).origin
+    } catch {
+      console.warn('[WARN] APP_ORIGIN tidak valid, menggunakan fallback.')
+    }
+  }
+  const redirectConfigured = (process.env.SPOTIFY_REDIRECT_URI || '').trim()
+  if (isRealEnvValue(redirectConfigured)) {
+    try {
+      return new URL(redirectConfigured).origin
+    } catch {
+      // lanjut ke fallback
+    }
+  }
+  if (process.env.VERCEL_PROJECT_PRODUCTION_URL) {
+    return `https://${process.env.VERCEL_PROJECT_PRODUCTION_URL.trim()}`
+  }
+  if (process.env.VERCEL_URL) {
+    return `https://${process.env.VERCEL_URL.trim()}`
+  }
+  return `http://${HOST}:${PORT}`
+}
+
+const APP_ORIGIN = resolveAppOrigin()
+const APP_ORIGIN_URL = new URL(APP_ORIGIN)
+const IS_HTTPS_ORIGIN = APP_ORIGIN_URL.protocol === 'https:' || IS_VERCEL
+
+const SPOTIFY_REDIRECT_URI = isRealEnvValue(
+  process.env.SPOTIFY_REDIRECT_URI || '',
+)
+  ? process.env.SPOTIFY_REDIRECT_URI.trim()
+  : `${APP_ORIGIN}/auth/spotify/callback`
+
+// Scope Spotify sengaja minimal (tanpa token streaming di sisi browser).
+const SPOTIFY_SCOPES = ['user-read-private']
+const SPOTIFY_AUTHORIZE_URL = 'https://accounts.spotify.com/authorize'
+const SPOTIFY_TOKEN_URL = 'https://accounts.spotify.com/api/token'
+const SPOTIFY_API_BASE = 'https://api.spotify.com/v1'
+const YOUTUBE_API_BASE = 'https://www.googleapis.com/youtube/v3'
+
+const COOKIE_SPOTIFY_SESSION = 'SpotYou-Website_sp'
+const COOKIE_SPOTIFY_EXPIRED = 'SpotYou-Website_sp_exp'
+const COOKIE_OAUTH_STATE = 'SpotYou-Website_oauth_state'
+const SESSION_TTL_SEC = 7 * 24 * 60 * 60
+const OAUTH_STATE_TTL_SEC = 10 * 60
+const UPSTREAM_TIMEOUT_MS = 10_000
+
+function getMissingSpotifyEnv() {
+  const missing = []
+  if (!isRealEnvValue(SPOTIFY_CLIENT_ID)) missing.push('SPOTIFY_CLIENT_ID')
+  if (!isRealEnvValue(SPOTIFY_CLIENT_SECRET))
+    missing.push('SPOTIFY_CLIENT_SECRET')
+  if (IS_VERCEL && !isRealEnvValue(RAW_SESSION_SECRET))
+    missing.push('SESSION_SECRET')
+  try {
+    const u = new URL(SPOTIFY_REDIRECT_URI)
+    if (!['http:', 'https:'].includes(u.protocol))
+      missing.push('SPOTIFY_REDIRECT_URI')
+  } catch {
+    missing.push('SPOTIFY_REDIRECT_URI')
+  }
+  return missing
+}
+
+function getMissingYouTubeEnv() {
+  const missing = []
+  if (!isRealEnvValue(YOUTUBE_API_KEY)) missing.push('YOUTUBE_API_KEY')
+  return missing
+}
+
+function isSpotifyConfigured() {
+  return getMissingSpotifyEnv().length === 0
+}
+
+function isYouTubeConfigured() {
+  return getMissingYouTubeEnv().length === 0
+}
+
+// ---------------------------------------------------------------------------
+// Error khusus agar status UI selalu akurat
+// ---------------------------------------------------------------------------
+class AppError extends Error {
+  constructor(status, code, message, extra = {}) {
+    super(message)
+    this.status = status
+    this.code = code
+    this.extra = extra
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Cookie terenkripsi AES-256-GCM (stateless & aman untuk Vercel Serverless)
+// ---------------------------------------------------------------------------
+function parseCookies(cookieHeader) {
+  const cookies = {}
+  if (!cookieHeader || typeof cookieHeader !== 'string') return cookies
+  for (const part of cookieHeader.split(';')) {
+    const eqIndex = part.indexOf('=')
+    if (eqIndex <= 0) continue
+    const key = part.slice(0, eqIndex).trim()
+    const rawVal = part.slice(eqIndex + 1).trim()
+    try {
+      cookies[key] = decodeURIComponent(rawVal)
+    } catch {
+      cookies[key] = rawVal
+    }
+  }
+  return cookies
+}
+
+function appendCookie(res, name, value, maxAgeSec) {
+  const flags = [
+    `${name}=${encodeURIComponent(value)}`,
+    'Path=/',
+    'HttpOnly',
+    'SameSite=Lax',
+    `Max-Age=${maxAgeSec}`,
+  ]
+  if (IS_HTTPS_ORIGIN) flags.push('Secure')
+  res.append('Set-Cookie', flags.join('; '))
+}
+
+function clearCookie(res, name) {
+  appendCookie(res, name, '', 0)
+}
+
+function sealPayload(payloadObj) {
+  const key = getSessionEncryptionKey()
+  if (!key) return null
+  const iv = crypto.randomBytes(12)
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv)
+  const plaintext = Buffer.from(JSON.stringify(payloadObj), 'utf8')
+  const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()])
+  const authTag = cipher.getAuthTag()
+  return Buffer.concat([iv, authTag, ciphertext]).toString('base64url')
+}
+
+function openPayload(tokenStr) {
+  const key = getSessionEncryptionKey()
+  if (!key || typeof tokenStr !== 'string' || !tokenStr) return null
+  try {
+    const buf = Buffer.from(tokenStr, 'base64url')
+    if (buf.length < 29) return null
+    const iv = buf.subarray(0, 12)
+    const authTag = buf.subarray(12, 28)
+    const ciphertext = buf.subarray(28)
+    const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv)
+    decipher.setAuthTag(authTag)
+    const plaintext = Buffer.concat([
+      decipher.update(ciphertext),
+      decipher.final(),
+    ])
+    return JSON.parse(plaintext.toString('utf8'))
+  } catch {
+    return null
+  }
+}
+
+function getSessionFromReq(req) {
+  const cookies = parseCookies(req.headers.cookie)
+  const spotifyData = openPayload(cookies[COOKIE_SPOTIFY_SESSION])
+  const oauthStateData = openPayload(cookies[COOKIE_OAUTH_STATE])
+  const spotifyTokenExpired = cookies[COOKIE_SPOTIFY_EXPIRED] === '1'
+
+  return {
+    spotify:
+      spotifyData && typeof spotifyData.accessToken === 'string'
+        ? spotifyData
+        : null,
+    oauthState: oauthStateData,
+    spotifyTokenExpired,
+  }
+}
+
+function saveSpotifySession(res, spotifyData) {
+  let sealed = sealPayload(spotifyData)
+  // Batas aman cookie browser ~4096 byte; jika terlalu besar, hilangkan profil opsional.
+  if (sealed && sealed.length > 3600) {
+    sealed = sealPayload({
+      accessToken: spotifyData.accessToken,
+      refreshToken: spotifyData.refreshToken || null,
+      expiresAt: spotifyData.expiresAt,
+      scope: spotifyData.scope,
+      profile: null,
+    })
+  }
+  if (!sealed || sealed.length > 3800) {
+    throw new AppError(
+      500,
+      'SESSION_COOKIE_ERROR',
+      'Gagal menyimpan sesi terenkripsi. Pastikan SESSION_SECRET telah diatur di environment variable.',
+    )
+  }
+  appendCookie(res, COOKIE_SPOTIFY_SESSION, sealed, SESSION_TTL_SEC)
+  clearCookie(res, COOKIE_SPOTIFY_EXPIRED)
+}
+
+function markSpotifyExpired(res) {
+  clearCookie(res, COOKIE_SPOTIFY_SESSION)
+  appendCookie(res, COOKIE_SPOTIFY_EXPIRED, '1', 3600)
+}
+
+function safeTimingEqual(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string') return false
+  const bufA = Buffer.from(a, 'utf8')
+  const bufB = Buffer.from(b, 'utf8')
+  if (bufA.length !== bufB.length) return false
+  return crypto.timingSafeEqual(bufA, bufB)
+}
+
+// ---------------------------------------------------------------------------
+// Pembatas laju ringan (best-effort per instance di serverless Vercel)
+// ---------------------------------------------------------------------------
+const rateBuckets = new Map()
+const RATE_LIMIT_WINDOW_MS = 60_000
+const RATE_LIMIT_MAX_REQUESTS = 30
+
+function checkRateLimit(req, res, next) {
+  const now = Date.now()
+  const key = req.ip || req.socket.remoteAddress || 'anon'
+  const entry = rateBuckets.get(key)
+
+  if (!entry || now > entry.resetAt) {
+    rateBuckets.set(key, { count: 1, resetAt: now + RATE_LIMIT_WINDOW_MS })
+    return next()
+  }
+
+  if (entry.count >= RATE_LIMIT_MAX_REQUESTS) {
+    return res.status(429).json({
+      error: {
+        code: 'RATE_LIMITED',
+        message:
+          'Terlalu banyak permintaan dalam satu menit. Tunggu sebentar lalu coba kembali.',
+      },
+    })
+  }
+
+  entry.count += 1
+  return next()
+}
+
+if (!IS_VERCEL) {
+  setInterval(
+    () => {
+      const now = Date.now()
+      for (const [key, entry] of rateBuckets.entries()) {
+        if (now > entry.resetAt) rateBuckets.delete(key)
+      }
+    },
+    5 * 60 * 1000,
+  ).unref()
+}
+
+// ---------------------------------------------------------------------------
+// Header keamanan & static files lokal (di Vercel file public/ dilayani CDN)
+// ---------------------------------------------------------------------------
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff')
+  res.setHeader('X-Frame-Options', 'DENY')
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin')
+  res.setHeader(
+    'Permissions-Policy',
+    'camera=(), microphone=(), geolocation=()',
+  )
+  res.setHeader(
+    'Content-Security-Policy',
+    [
+      "default-src 'self'",
+      "script-src 'self' https://www.youtube.com https://s.ytimg.com",
+      "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+      "font-src 'self' https://fonts.gstatic.com data:",
+      "img-src 'self' data: https://i.ytimg.com https://yt3.ggpht.com https://i.scdn.co https://mosaic.scdn.co https://image-cdn-ak.spotifycdn.com https://image-cdn-fa.spotifycdn.com",
+      'frame-src https://www.youtube.com https://www.youtube-nocookie.com https://open.spotify.com',
+      "connect-src 'self'",
+      "object-src 'none'",
+      "base-uri 'self'",
+      "form-action 'self'",
+    ].join('; '),
+  )
+  next()
+})
+
+app.use(express.json({ limit: '16kb' }))
+if (!IS_VERCEL) {
+  app.use(
+    express.static(path.join(__dirname, 'public'), {
+      etag: true,
+      maxAge: '1h',
+    }),
+  )
+}
+
+// ---------------------------------------------------------------------------
+// Utilitas validasi & pemanggilan API aman
+// ---------------------------------------------------------------------------
+async function safeJson(response) {
+  const text = await response.text()
+  if (!text) return null
+  try {
+    return JSON.parse(text)
+  } catch {
+    return { _raw: text.slice(0, 200) }
+  }
+}
+
+async function fetchUpstream(url, options = {}) {
+  try {
+    return await fetch(url, {
+      ...options,
+      signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
+    })
+  } catch (err) {
+    if (err && (err.name === 'TimeoutError' || err.name === 'AbortError')) {
+      throw new AppError(
+        504,
+        'UPSTREAM_TIMEOUT',
+        'Permintaan ke layanan eksternal melampaui batas waktu. Periksa koneksi internet Anda lalu coba lagi.',
+      )
+    }
+    throw new AppError(
+      502,
+      'UPSTREAM_NETWORK_ERROR',
+      'Gagal menghubungi layanan resmi. Pastikan koneksi internet stabil.',
+    )
+  }
+}
+
+function validateSearchQuery(rawQuery) {
+  if (typeof rawQuery !== 'string') {
+    throw new AppError(
+      400,
+      'INVALID_QUERY',
+      'Kata kunci pencarian harus berupa teks.',
+    )
+  }
+  const cleaned = rawQuery
+    .replace(/[\u0000-\u001F\u007F]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (cleaned.length < 2) {
+    throw new AppError(
+      400,
+      'INVALID_QUERY',
+      'Masukkan minimal 2 karakter untuk mencari.',
+    )
+  }
+  if (cleaned.length > 100) {
+    throw new AppError(
+      400,
+      'INVALID_QUERY',
+      'Kata kunci maksimal 100 karakter.',
+    )
+  }
+  return cleaned
+}
+
+function parseIsoDurationMs(iso) {
+  if (typeof iso !== 'string') return null
+  const match = iso.match(/^PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?$/)
+  if (!match) return null
+  const hours = Number.parseInt(match[1] || '0', 10)
+  const minutes = Number.parseInt(match[2] || '0', 10)
+  const seconds = Number.parseInt(match[3] || '0', 10)
+  return (hours * 3600 + minutes * 60 + seconds) * 1000
+}
+
+function safeHttpsUrl(urlStr, allowedHosts) {
+  if (typeof urlStr !== 'string') return null
+  try {
+    const parsed = new URL(urlStr)
+    if (parsed.protocol !== 'https:') return null
+    if (!allowedHosts.includes(parsed.hostname)) return null
+    return parsed.toString()
+  } catch {
+    return null
+  }
+}
+
+function isValidSpotifyId(id) {
+  return typeof id === 'string' && /^[A-Za-z0-9]{10,32}$/.test(id)
+}
+
+function isValidYouTubeId(id) {
+  return typeof id === 'string' && /^[A-Za-z0-9_-]{11}$/.test(id)
+}
+
+function getSpotifyBasicAuthHeader() {
+  return (
+    'Basic ' +
+    Buffer.from(`${SPOTIFY_CLIENT_ID}:${SPOTIFY_CLIENT_SECRET}`).toString(
+      'base64',
+    )
+  )
+}
+
+// ---------------------------------------------------------------------------
+// OAuth Spotify & penyegaran token sisi server
+// ---------------------------------------------------------------------------
+async function exchangeSpotifyCode(code) {
+  const body = new URLSearchParams({
+    grant_type: 'authorization_code',
+    code,
+    redirect_uri: SPOTIFY_REDIRECT_URI,
+  })
+
+  const response = await fetchUpstream(SPOTIFY_TOKEN_URL, {
+    method: 'POST',
+    headers: {
+      Authorization: getSpotifyBasicAuthHeader(),
+      'Content-Type': 'application/x-www-form-urlencoded',
+    },
+    body: body.toString(),
+  })
+
+  const data = await safeJson(response)
+  if (!response.ok || !data || !data.access_token) {
+    throw new AppError(
+      502,
+      'SPOTIFY_TOKEN_EXCHANGE_FAILED',
+      'Pertukaran kode otorisasi Spotify gagal. Periksa Client ID, Client Secret, dan Redirect URI di Dashboard Spotify.',
+    )
+  }
+  return data
+}
+
+async function refreshSpotifyToken(res, session) {
+  if (!session.spotify || !session.spotify.refreshToken) {
+    session.spotify = null
+    markSpotifyExpired(res)
+    throw new AppError(
+      401,
+      'SPOTIFY_TOKEN_EXPIRED',
+      'Sesi Spotify Anda telah kedaluwarsa. Silakan hubungkan kembali akun Spotify.',
+    )
+  }
+
+  const body = new URLSearchParams({
+    grant_type: 'refresh_token',
+    refresh_token: session.spotify.refreshToken,
+  })
+
+  const response = await fetchUpstream(SPOTIFY_TOKEN_URL, {
+    method: 'POST',
+    headers: {
+      Authorization: getSpotifyBasicAuthHeader(),
+      'Content-Type': 'application/x-www-form-urlencoded',
+    },
+    body: body.toString(),
+  })
+
+  const data = await safeJson(response)
+  if (!response.ok || !data || !data.access_token) {
+    session.spotify = null
+    markSpotifyExpired(res)
+    throw new AppError(
+      401,
+      'SPOTIFY_TOKEN_EXPIRED',
+      'Token Spotify tidak dapat diperbarui (mungkin dicabut atau kedaluwarsa). Hubungkan ulang akun Anda.',
+    )
+  }
+
+  const expiresInSec = Number(data.expires_in) || 3600
+  session.spotify.accessToken = data.access_token
+  session.spotify.expiresAt = Date.now() + expiresInSec * 1000
+  if (typeof data.refresh_token === 'string' && data.refresh_token) {
+    session.spotify.refreshToken = data.refresh_token
+  }
+  if (typeof data.scope === 'string' && data.scope) {
+    session.spotify.scope = data.scope
+  }
+  session.spotifyTokenExpired = false
+  saveSpotifySession(res, session.spotify)
+  return session.spotify.accessToken
+}
+
+async function getValidSpotifyAccessToken(res, session) {
+  if (!session.spotify) {
+    if (session.spotifyTokenExpired) {
+      throw new AppError(
+        401,
+        'SPOTIFY_TOKEN_EXPIRED',
+        'Sesi Spotify Anda telah kedaluwarsa. Hubungkan ulang akun untuk melanjutkan.',
+      )
+    }
+    throw new AppError(
+      401,
+      'SPOTIFY_NOT_CONNECTED',
+      'Akun Spotify belum terhubung. Klik "Hubungkan Spotify" untuk memulai alur OAuth resmi.',
+    )
+  }
+
+  if (Date.now() < session.spotify.expiresAt - 60_000) {
+    return session.spotify.accessToken
+  }
+  return refreshSpotifyToken(res, session)
+}
+
+async function fetchSpotifyProfile(accessToken) {
+  const response = await fetchUpstream(`${SPOTIFY_API_BASE}/me`, {
+    headers: { Authorization: `Bearer ${accessToken}` },
+  })
+  if (!response.ok) return null
+  const data = await safeJson(response)
+  if (!data) return null
+  return {
+    displayName:
+      typeof data.display_name === 'string' && data.display_name.trim()
+        ? data.display_name.trim()
+        : data.id || 'Pengguna Spotify',
+    country: typeof data.country === 'string' ? data.country : null,
+    product: typeof data.product === 'string' ? data.product : 'unknown',
+  }
+}
+
+function redirectWithAuthError(res, code) {
+  return res.redirect(`${APP_ORIGIN}/?authError=${encodeURIComponent(code)}`)
+}
+
+// Endpoint awal alur OAuth Spotify
+app.get('/auth/spotify/login', (req, res) => {
+  if (!isSpotifyConfigured()) {
+    return redirectWithAuthError(res, 'spotify_not_configured')
+  }
+
+  // Pastikan login berjalan di origin yang sama dengan SPOTIFY_REDIRECT_URI
+  const reqHost = (req.get('host') || '').toLowerCase()
+  if (reqHost && reqHost !== APP_ORIGIN_URL.host.toLowerCase()) {
+    return res.redirect(`${APP_ORIGIN}/auth/spotify/login`)
+  }
+
+  const state = crypto.randomBytes(24).toString('base64url')
+  const sealedState = sealPayload({
+    state,
+    exp: Date.now() + OAUTH_STATE_TTL_SEC * 1000,
+  })
+  appendCookie(res, COOKIE_OAUTH_STATE, sealedState, OAUTH_STATE_TTL_SEC)
+
+  const params = new URLSearchParams({
+    response_type: 'code',
+    client_id: SPOTIFY_CLIENT_ID,
+    scope: SPOTIFY_SCOPES.join(' '),
+    redirect_uri: SPOTIFY_REDIRECT_URI,
+    state,
+    show_dialog: 'true',
+  })
+
+  return res.redirect(`${SPOTIFY_AUTHORIZE_URL}?${params.toString()}`)
+})
+
+// Endpoint callback OAuth Spotify
+app.get('/auth/spotify/callback', async (req, res) => {
+  if (!isSpotifyConfigured()) {
+    return redirectWithAuthError(res, 'spotify_not_configured')
+  }
+
+  const { code, state, error } = req.query
+  const session = getSessionFromReq(req)
+  clearCookie(res, COOKIE_OAUTH_STATE)
+
+  if (error) {
+    return redirectWithAuthError(
+      res,
+      error === 'access_denied' ? 'access_denied' : 'oauth_error',
+    )
+  }
+
+  const savedState = session.oauthState
+  const validState =
+    typeof state === 'string' &&
+    savedState &&
+    typeof savedState.state === 'string' &&
+    Date.now() <= Number(savedState.exp) &&
+    safeTimingEqual(state, savedState.state)
+
+  if (!validState) {
+    return redirectWithAuthError(res, 'state_mismatch')
+  }
+
+  if (typeof code !== 'string' || !code.trim()) {
+    return redirectWithAuthError(res, 'missing_code')
+  }
+
+  try {
+    const tokenData = await exchangeSpotifyCode(code.trim())
+    const expiresInSec = Number(tokenData.expires_in) || 3600
+    const profile = await fetchSpotifyProfile(tokenData.access_token)
+
+    saveSpotifySession(res, {
+      accessToken: tokenData.access_token,
+      refreshToken: tokenData.refresh_token || null,
+      expiresAt: Date.now() + expiresInSec * 1000,
+      scope:
+        typeof tokenData.scope === 'string'
+          ? tokenData.scope
+          : SPOTIFY_SCOPES.join(' '),
+      profile,
+    })
+    return res.redirect(`${APP_ORIGIN}/?spotify=connected`)
+  } catch (err) {
+    console.error('[Spotify OAuth]', err.code || err.message)
+    return redirectWithAuthError(res, 'token_exchange_failed')
+  }
+})
+
+// Logout menghapus seluruh cookie sesi Spotify
+app.post('/auth/spotify/logout', (req, res) => {
+  const origin = req.get('origin')
+  const xhr = req.get('x-requested-with')
+  if (origin && origin !== APP_ORIGIN) {
+    return res.status(403).json({
+      error: {
+        code: 'FORBIDDEN_ORIGIN',
+        message: 'Asal permintaan ditolak.',
+      },
+    })
+  }
+  if (!origin && xhr !== 'SpotYou-Website') {
+    return res.status(403).json({
+      error: {
+        code: 'INVALID_REQUEST',
+        message: 'Header konfirmasi tidak valid.',
+      },
+    })
+  }
+
+  clearCookie(res, COOKIE_SPOTIFY_SESSION)
+  clearCookie(res, COOKIE_SPOTIFY_EXPIRED)
+  clearCookie(res, COOKIE_OAUTH_STATE)
+  return res.json({ ok: true })
+})
+
+// ---------------------------------------------------------------------------
+// Endpoint Status Koneksi (aman, tidak pernah memaparkan rahasia/token)
+// ---------------------------------------------------------------------------
+app.get('/api/status', (req, res) => {
+  const session = getSessionFromReq(req)
+  const missingSpotify = getMissingSpotifyEnv()
+  const missingYouTube = getMissingYouTubeEnv()
+
+  const connected = Boolean(session.spotify && missingSpotify.length === 0)
+  const profile =
+    connected && session.spotify ? session.spotify.profile || null : null
+
+  return res.json({
+    serverTime: new Date().toISOString(),
+    appOrigin: APP_ORIGIN,
+    spotify: {
+      configured: missingSpotify.length === 0,
+      missingEnv: missingSpotify,
+      connected,
+      tokenExpired: Boolean(session.spotifyTokenExpired && !connected),
+      redirectUri: SPOTIFY_REDIRECT_URI,
+      scopes: SPOTIFY_SCOPES,
+      profile,
+    },
+    youtube: {
+      configured: missingYouTube.length === 0,
+      missingEnv: missingYouTube,
+    },
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Pencarian Spotify melalui backend (Web API v1)
+// ---------------------------------------------------------------------------
+function normalizeSpotifyItem(item, type) {
+  if (!item || !isValidSpotifyId(item.id)) return null
+
+  const images =
+    type === 'track'
+      ? item.album && Array.isArray(item.album.images)
+        ? item.album.images
+        : []
+      : Array.isArray(item.images)
+        ? item.images
+        : []
+  const imageUrl =
+    images.length > 0
+      ? safeHttpsUrl(images[0].url, [
+          'i.scdn.co',
+          'mosaic.scdn.co',
+          'image-cdn-ak.spotifycdn.com',
+          'image-cdn-fa.spotifycdn.com',
+        ])
+      : null
+  const externalUrl = safeHttpsUrl(
+    item.external_urls && item.external_urls.spotify,
+    ['open.spotify.com'],
+  )
+
+  if (type === 'track') {
+    const artists = Array.isArray(item.artists)
+      ? item.artists
+          .map((a) => a.name)
+          .filter(Boolean)
+          .join(', ')
+      : 'Artis tidak tersedia'
+    const albumName =
+      item.album && item.album.name ? item.album.name : 'Album tidak tersedia'
+    const releaseDate =
+      item.album && typeof item.album.release_date === 'string'
+        ? item.album.release_date
+        : null
+    const year = releaseDate ? releaseDate.slice(0, 4) : null
+    return {
+      id: item.id,
+      source: 'spotify',
+      kind: 'track',
+      title: item.name || 'Tanpa Judul',
+      subtitle: artists,
+      meta: [albumName, year].filter(Boolean).join(' · '),
+      durationMs:
+        typeof item.duration_ms === 'number' ? item.duration_ms : null,
+      releaseDate,
+      explicit: typeof item.explicit === 'boolean' ? item.explicit : null,
+      imageUrl,
+      externalUrl,
+      embedUrl: `https://open.spotify.com/embed/track/${item.id}`,
+      capabilities: {
+        embed: true,
+        external: Boolean(externalUrl),
+        directStream: false,
+      },
+    }
+  }
+
+  if (type === 'album') {
+    const artists = Array.isArray(item.artists)
+      ? item.artists
+          .map((a) => a.name)
+          .filter(Boolean)
+          .join(', ')
+      : 'Artis tidak tersedia'
+    const releaseDate =
+      typeof item.release_date === 'string' ? item.release_date : null
+    const albumType = item.album_type ? item.album_type.toUpperCase() : 'ALBUM'
+    const trackCount =
+      typeof item.total_tracks === 'number' ? `${item.total_tracks} trek` : null
+    return {
+      id: item.id,
+      source: 'spotify',
+      kind: 'album',
+      title: item.name || 'Tanpa Judul',
+      subtitle: artists,
+      meta: [
+        albumType,
+        trackCount,
+        releaseDate ? releaseDate.slice(0, 4) : null,
+      ]
+        .filter(Boolean)
+        .join(' · '),
+      durationMs: null,
+      releaseDate,
+      explicit: null,
+      imageUrl,
+      externalUrl,
+      embedUrl: `https://open.spotify.com/embed/album/${item.id}`,
+      capabilities: {
+        embed: true,
+        external: Boolean(externalUrl),
+        directStream: false,
+      },
+    }
+  }
+
+  const genres = Array.isArray(item.genres)
+    ? item.genres.slice(0, 2).join(', ')
+    : ''
+  const followers =
+    item.followers && typeof item.followers.total === 'number'
+      ? `${item.followers.total.toLocaleString('id-ID')} pengikut`
+      : null
+  return {
+    id: item.id,
+    source: 'spotify',
+    kind: 'artist',
+    title: item.name || 'Artis',
+    subtitle: 'Profil Artis',
+    meta:
+      [genres || null, followers].filter(Boolean).join(' · ') ||
+      'Katalog Spotify',
+    durationMs: null,
+    releaseDate: null,
+    explicit: null,
+    imageUrl,
+    externalUrl,
+    embedUrl: `https://open.spotify.com/embed/artist/${item.id}`,
+    capabilities: {
+      embed: true,
+      external: Boolean(externalUrl),
+      directStream: false,
+    },
+  }
+}
+
+app.get('/api/spotify/search', checkRateLimit, async (req, res, next) => {
+  try {
+    const missing = getMissingSpotifyEnv()
+    if (missing.length > 0) {
+      throw new AppError(
+        503,
+        'SPOTIFY_NOT_CONFIGURED',
+        'Integrasi Spotify belum dikonfigurasi pada environment variable server.',
+        { missingEnv: missing },
+      )
+    }
+
+    const q = validateSearchQuery(req.query.q)
+    const allowedTypes = ['track', 'album', 'artist']
+    const type = allowedTypes.includes(req.query.type)
+      ? req.query.type
+      : 'track'
+
+    const session = getSessionFromReq(req)
+    let accessToken = await getValidSpotifyAccessToken(res, session)
+
+    const buildUrl = () => {
+      const params = new URLSearchParams({
+        q,
+        type,
+        limit: '10',
+      })
+      if (/^[A-Z]{2}$/.test(SPOTIFY_MARKET)) {
+        params.set('market', SPOTIFY_MARKET)
+      }
+      return `${SPOTIFY_API_BASE}/search?${params.toString()}`
+    }
+
+    let response = await fetchUpstream(buildUrl(), {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    })
+
+    if (
+      response.status === 401 &&
+      session.spotify &&
+      session.spotify.refreshToken
+    ) {
+      accessToken = await refreshSpotifyToken(res, session)
+      response = await fetchUpstream(buildUrl(), {
+        headers: { Authorization: `Bearer ${accessToken}` },
+      })
+    }
+
+    const data = await safeJson(response)
+    if (response.status === 401) {
+      markSpotifyExpired(res)
+      throw new AppError(
+        401,
+        'SPOTIFY_TOKEN_EXPIRED',
+        'Token Spotify tidak valid atau kedaluwarsa. Hubungkan ulang akun Spotify.',
+      )
+    }
+    if (response.status === 429) {
+      throw new AppError(
+        429,
+        'RATE_LIMITED',
+        'Batas permintaan Spotify tercapai sementara. Coba lagi sebentar lagi.',
+      )
+    }
+    if (response.status === 403) {
+      throw new AppError(
+        403,
+        'SPOTIFY_FORBIDDEN',
+        'Spotify menolak akses. Pastikan akun Anda terdaftar pada daftar pengguna Development Mode di Dashboard Spotify.',
+      )
+    }
+    if (!response.ok || !data) {
+      throw new AppError(
+        502,
+        'SPOTIFY_API_ERROR',
+        `Spotify Web API mengembalikan kesalahan (HTTP ${response.status}).`,
+      )
+    }
+
+    const bucketKey = `${type}s`
+    const rawItems =
+      data[bucketKey] && Array.isArray(data[bucketKey].items)
+        ? data[bucketKey].items
+        : []
+    const items = rawItems
+      .map((item) => normalizeSpotifyItem(item, type))
+      .filter(Boolean)
+
+    return res.json({
+      source: 'spotify',
+      query: q,
+      type,
+      items,
+    })
+  } catch (err) {
+    return next(err)
+  }
+})
+
+// ---------------------------------------------------------------------------
+// Pencarian YouTube melalui backend (YouTube Data API v3)
+// ---------------------------------------------------------------------------
+app.get('/api/youtube/search', checkRateLimit, async (req, res, next) => {
+  try {
+    const missing = getMissingYouTubeEnv()
+    if (missing.length > 0) {
+      throw new AppError(
+        503,
+        'YOUTUBE_NOT_CONFIGURED',
+        'Kunci YouTube Data API v3 belum diatur pada environment variable server.',
+        { missingEnv: missing },
+      )
+    }
+
+    const q = validateSearchQuery(req.query.q)
+    const musicOnly = req.query.musicOnly !== '0'
+
+    const searchParams = new URLSearchParams({
+      part: 'snippet',
+      type: 'video',
+      videoEmbeddable: 'true',
+      safeSearch: 'moderate',
+      maxResults: '10',
+      q,
+      key: YOUTUBE_API_KEY,
+    })
+    if (musicOnly) {
+      searchParams.set('videoCategoryId', '10')
+    }
+
+    const searchRes = await fetchUpstream(
+      `${YOUTUBE_API_BASE}/search?${searchParams.toString()}`,
+    )
+    const searchData = await safeJson(searchRes)
+
+    if (!searchRes.ok || !searchData) {
+      const apiReason =
+        searchData &&
+        searchData.error &&
+        Array.isArray(searchData.error.errors) &&
+        searchData.error.errors[0]
+          ? searchData.error.errors[0].reason
+          : ''
+      if (apiReason === 'quotaExceeded' || apiReason === 'dailyLimitExceeded') {
+        throw new AppError(
+          403,
+          'YOUTUBE_QUOTA_EXCEEDED',
+          'Kuota harian YouTube Data API telah habis. Coba lagi besok atau periksa konsol Google Cloud.',
+        )
+      }
+      if (apiReason === 'keyInvalid' || apiReason === 'accessNotConfigured') {
+        throw new AppError(
+          503,
+          'YOUTUBE_KEY_INVALID',
+          'Kunci YouTube Data API tidak valid atau YouTube Data API v3 belum diaktifkan pada proyek Google Cloud.',
+        )
+      }
+      throw new AppError(
+        502,
+        'YOUTUBE_API_ERROR',
+        `YouTube Data API mengembalikan kesalahan (HTTP ${searchRes.status}).`,
+      )
+    }
+
+    const rawItems = Array.isArray(searchData.items) ? searchData.items : []
+    const videoIds = rawItems
+      .map((item) => item && item.id && item.id.videoId)
+      .filter(isValidYouTubeId)
+
+    const detailsMap = new Map()
+    if (videoIds.length > 0) {
+      const detailParams = new URLSearchParams({
+        part: 'contentDetails,status',
+        id: videoIds.join(','),
+        key: YOUTUBE_API_KEY,
+      })
+      const detailRes = await fetchUpstream(
+        `${YOUTUBE_API_BASE}/videos?${detailParams.toString()}`,
+      )
+      if (detailRes.ok) {
+        const detailData = await safeJson(detailRes)
+        const detailItems =
+          detailData && Array.isArray(detailData.items) ? detailData.items : []
+        for (const d of detailItems) {
+          if (!d || !isValidYouTubeId(d.id)) continue
+          detailsMap.set(d.id, {
+            durationMs: d.contentDetails
+              ? parseIsoDurationMs(d.contentDetails.duration)
+              : null,
+            embeddable: d.status ? d.status.embeddable !== false : true,
+          })
+        }
+      }
+    }
+
+    const items = rawItems
+      .map((item) => {
+        const id = item && item.id && item.id.videoId
+        if (!isValidYouTubeId(id)) return null
+        const snippet = item.snippet || {}
+        const detail = detailsMap.get(id) || {
+          durationMs: null,
+          embeddable: true,
+        }
+        const thumbs = snippet.thumbnails || {}
+        const rawThumb =
+          (thumbs.high && thumbs.high.url) ||
+          (thumbs.medium && thumbs.medium.url) ||
+          (thumbs.default && thumbs.default.url) ||
+          null
+        const imageUrl = safeHttpsUrl(rawThumb, [
+          'i.ytimg.com',
+          'yt3.ggpht.com',
+        ])
+        const publishedAt =
+          typeof snippet.publishedAt === 'string'
+            ? snippet.publishedAt.slice(0, 10)
+            : null
+        const year = publishedAt ? publishedAt.slice(0, 4) : null
+
+        return {
+          id,
+          source: 'youtube',
+          kind: 'video',
+          title: snippet.title || 'Video YouTube',
+          subtitle: snippet.channelTitle || 'Kanal YouTube',
+          meta: [musicOnly ? 'Musik' : 'Video', year]
+            .filter(Boolean)
+            .join(' · '),
+          durationMs: detail.durationMs,
+          releaseDate: publishedAt,
+          embeddable: detail.embeddable,
+          imageUrl,
+          externalUrl: `https://www.youtube.com/watch?v=${id}`,
+          capabilities: {
+            iframePlayer: detail.embeddable,
+            external: true,
+            directStream: false,
+          },
+        }
+      })
+      .filter(Boolean)
+
+    return res.json({
+      source: 'youtube',
+      query: q,
+      musicOnly,
+      items,
+    })
+  } catch (err) {
+    return next(err)
+  }
+})
+
+// ---------------------------------------------------------------------------
+// Penanganan 404 API & error terpusat
+// ---------------------------------------------------------------------------
+app.use('/api', (req, res) => {
+  res.status(404).json({
+    error: { code: 'NOT_FOUND', message: 'Endpoint API tidak ditemukan.' },
+  })
+})
+
+app.use((err, req, res, next) => {
+  if (res.headersSent) return next(err)
+  if (err instanceof AppError) {
+    return res.status(err.status).json({
+      error: {
+        code: err.code,
+        message: err.message,
+        ...err.extra,
+      },
+    })
+  }
+  console.error('[Server Error]', err && err.message ? err.message : err)
+  return res.status(500).json({
+    error: {
+      code: 'INTERNAL_ERROR',
+      message: 'Terjadi kesalahan internal pada server.',
+    },
+  })
+})
+
+// Jalankan HTTP server hanya saat dieksekusi langsung (lokal / VS Code F5)
+if (require.main === module) {
+  app.listen(PORT, HOST, () => {
+    console.log(`\nSpotYou-Website berjalan di ${APP_ORIGIN}`)
+    console.log(
+      `Spotify API : ${isSpotifyConfigured() ? 'Terkonfigurasi' : 'Belum diatur (' + getMissingSpotifyEnv().join(', ') + ')'}`,
+    )
+    console.log(
+      `YouTube API : ${isYouTubeConfigured() ? 'Terkonfigurasi' : 'Belum diatur (' + getMissingYouTubeEnv().join(', ') + ')'}`,
+    )
+    if (!isRealEnvValue(RAW_SESSION_SECRET)) {
+      console.log(
+        'SESSION_SECRET lokal kosong -> memakai kunci sementara di memori.',
+      )
+    }
+  })
+}
+
+module.exports = app
