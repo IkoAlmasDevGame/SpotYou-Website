@@ -100,7 +100,7 @@ const DEMO_ITEMS = [
 // State Aplikasi
 // ---------------------------------------------------------------------------
 const state = {
-  source: 'demo', // 'demo' | 'spotify' | 'youtube'
+  source: 'demo',
   status: null,
   online: navigator.onLine,
   lastQuery: '',
@@ -112,7 +112,7 @@ const state = {
   pendingYouTubeItem: null,
   ytPollTimer: null,
   ytSeeking: false,
-  activeDeckMode: null, // 'youtube' | 'spotify' | null
+  activeDeckMode: null,
 }
 
 // ---------------------------------------------------------------------------
@@ -157,6 +157,7 @@ const el = {
   ytCardBody: document.getElementById('status-youtube-card'),
   btnConnectSpotify: document.getElementById('btn-connect-spotify'),
   btnDisconnectSpotify: document.getElementById('btn-disconnect-spotify'),
+  envOriginNote: document.getElementById('status-env-origin-note'),
 
   deckSummaryTitle: document.getElementById('deck-summary-title'),
   deckSummaryMeta: document.getElementById('deck-summary-meta'),
@@ -196,7 +197,7 @@ const el = {
 }
 
 // ---------------------------------------------------------------------------
-// Utilitas aman (DOM murni tanpa innerHTML untuk data dinamis)
+// Utilitas aman
 // ---------------------------------------------------------------------------
 function hashString(str) {
   let h = 2166136261
@@ -213,31 +214,25 @@ function formatDuration(ms) {
   const h = Math.floor(totalSec / 3600)
   const m = Math.floor((totalSec % 3600) / 60)
   const s = totalSec % 60
-  if (h > 0) {
+  if (h > 0)
     return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`
-  }
   return `${m}:${String(s).padStart(2, '0')}`
 }
 
 function formatSeconds(sec) {
   if (!Number.isFinite(sec) || sec < 0) return '0:00'
   const total = Math.floor(sec)
-  const m = Math.floor(total / 60)
-  const s = total % 60
-  return `${m}:${String(s).padStart(2, '0')}`
+  return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, '0')}`
 }
 
 function createSvgNode(tag, attrs = {}) {
   const node = document.createElementNS('http://www.w3.org/2000/svg', tag)
-  for (const [k, v] of Object.entries(attrs)) {
-    node.setAttribute(k, String(v))
-  }
+  for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, String(v))
   return node
 }
 
-// Sampul geometris orisinal lokal bergaya poster editorial (bebas hak cipta & offline-ready)
 function createArtworkSvg(seedStr, accentHint) {
-  const seed = hashString(String(seedStr || 'SpotYou-Website'))
+  const seed = hashString(String(seedStr || 'nadaloka'))
   const palettes = [
     ['#E8DFCE', '#1D5B47', '#171614'],
     ['#EFE4D6', '#B5382A', '#171614'],
@@ -260,7 +255,6 @@ function createArtworkSvg(seedStr, accentHint) {
   )
 
   if (variant === 0) {
-    // Piringan & garis kisi arsip
     svg.appendChild(
       createSvgNode('circle', {
         cx: 112 + (seed % 70),
@@ -302,7 +296,6 @@ function createArtworkSvg(seedStr, accentHint) {
       )
     }
   } else if (variant === 1) {
-    // Batang ritme asimetris
     for (let i = 0; i < 12; i += 1) {
       const h = 36 + (((seed >> (i % 8)) + i * 29) % 128)
       const fill = i % 4 === 0 ? accent : ink
@@ -318,7 +311,6 @@ function createArtworkSvg(seedStr, accentHint) {
       )
     }
   } else {
-    // Busur akustik berlapis
     svg.appendChild(
       createSvgNode('rect', {
         x: 0,
@@ -343,7 +335,6 @@ function createArtworkSvg(seedStr, accentHint) {
       )
     }
   }
-
   return svg
 }
 
@@ -379,6 +370,19 @@ function clearElement(node) {
   while (node.firstChild) node.removeChild(node.firstChild)
 }
 
+async function copyText(value, successMsg) {
+  try {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(value)
+      showToast(successMsg)
+      return
+    }
+  } catch {
+    // lanjut ke fallback textarea
+  }
+  showToast(`Salin manual: ${value}`)
+}
+
 // ---------------------------------------------------------------------------
 // Deteksi offline / online
 // ---------------------------------------------------------------------------
@@ -402,13 +406,12 @@ window.addEventListener('offline', () => {
 })
 
 // ---------------------------------------------------------------------------
-// Pengambilan & rendering status koneksi resmi
+// Status koneksi resmi
 // ---------------------------------------------------------------------------
 function handleAuthQueryNotice() {
   const params = new URLSearchParams(window.location.search)
   const authStatus = params.get('spotify')
   const authError = params.get('authError')
-
   if (!authStatus && !authError) return
 
   if (authStatus === 'connected') {
@@ -417,10 +420,10 @@ function handleAuthQueryNotice() {
   } else if (authError) {
     const messages = {
       spotify_not_configured:
-        'Kredensial Spotify belum diatur di file .env server.',
+        'Kredensial Spotify atau SESSION_SECRET belum diatur di server.',
       access_denied: 'Izin otorisasi Spotify dibatalkan oleh pengguna.',
       state_mismatch:
-        'Validasi CSRF state OAuth gagal. Coba mulai ulang dari http://127.0.0.1:3000.',
+        'Validasi CSRF state OAuth gagal. Mulai ulang login dari domain utama aplikasi.',
       missing_code: 'Kode otorisasi dari Spotify tidak diterima.',
       token_exchange_failed:
         'Penukaran token Spotify gagal. Periksa Client Secret dan Redirect URI.',
@@ -431,8 +434,18 @@ function handleAuthQueryNotice() {
       'error',
     )
   }
-
   window.history.replaceState({}, '', window.location.pathname)
+}
+
+function appendCopyRedirectButton(container, redirectUri) {
+  const btn = document.createElement('button')
+  btn.type = 'button'
+  btn.className = 'btn btn-quiet btn-sm'
+  btn.textContent = 'Salin Redirect URI'
+  btn.addEventListener('click', () =>
+    copyText(redirectUri, 'Redirect URI berhasil disalin.'),
+  )
+  container.appendChild(btn)
 }
 
 function renderStatusUI() {
@@ -442,7 +455,15 @@ function renderStatusUI() {
   const sp = data.spotify
   const yt = data.youtube
 
-  // Header status chips
+  if (el.envOriginNote) {
+    const modeLabel =
+      data.runtime === 'vercel' ? 'Vercel Serverless' : 'Lokal Express'
+    setText(
+      el.envOriginNote,
+      `Runtime aktif: ${modeLabel} · Origin server: ${data.appOrigin}`,
+    )
+  }
+
   if (!sp.configured) {
     el.navSpotify.dataset.state = 'off'
     setText(el.navSpotify.lastElementChild, 'SP: Belum Diatur')
@@ -480,11 +501,12 @@ function renderStatusUI() {
     setText(el.spCardState, 'BELUM DIKONFIGURASI')
     const p = document.createElement('p')
     p.textContent =
-      'Isi kredensial aplikasi resmi pada file .env lalu muat ulang server.'
+      'Isi environment variable berikut di .env (lokal) atau Vercel Environment Variables lalu lakukan redeploy.'
     const kv = document.createElement('div')
     kv.className = 'status-kv'
     kv.textContent = `Variabel kosong: ${sp.missingEnv.join(', ')}\nRedirect URI diharapkan: ${sp.redirectUri}`
     el.spCardBody.append(p, kv)
+    appendCopyRedirectButton(el.spCardBody, sp.redirectUri)
   } else if (sp.tokenExpired) {
     setText(el.spCardState, 'TOKEN KEDALUWARSA')
     const p = document.createElement('p')
@@ -505,7 +527,7 @@ function renderStatusUI() {
     const p = document.createElement('p')
     p.textContent = `Terhubung sebagai ${profile.displayName || 'Pengguna Spotify'} (paket: ${tier}${profile.country ? `, wilayah: ${profile.country}` : ''}).`
     const p2 = document.createElement('p')
-    p2.textContent = `Scope aktif: ${sp.scopes.join(', ')}. Token disimpan eksklusif di sesi server; pemutaran menggunakan Embed resmi atau tautan aplikasi Spotify.`
+    p2.textContent = `Scope aktif: ${sp.scopes.join(', ')}. Token disimpan terenkripsi di cookie HttpOnly; pemutaran memakai Embed resmi atau tautan aplikasi Spotify.`
     el.spCardBody.append(p, p2)
     el.btnDisconnectSpotify.hidden = false
   } else {
@@ -517,6 +539,7 @@ function renderStatusUI() {
     kv.className = 'status-kv'
     kv.textContent = `Redirect URI: ${sp.redirectUri}\nScope minimal: ${sp.scopes.join(', ')}`
     el.spCardBody.append(p, kv)
+    appendCopyRedirectButton(el.spCardBody, sp.redirectUri)
     el.btnConnectSpotify.hidden = false
     setText(el.btnConnectSpotify, 'Hubungkan Spotify')
   }
@@ -527,7 +550,7 @@ function renderStatusUI() {
     setText(el.ytCardState, 'BELUM DIKONFIGURASI')
     const p = document.createElement('p')
     p.textContent =
-      'Tambahkan kunci YouTube Data API v3 pada file .env agar pencarian video musik aktif.'
+      'Tambahkan kunci YouTube Data API v3 pada .env (lokal) atau Vercel Environment Variables agar pencarian video musik aktif.'
     const kv = document.createElement('div')
     kv.className = 'status-kv'
     kv.textContent = `Variabel kosong: ${yt.missingEnv.join(', ')}`
@@ -554,8 +577,8 @@ async function fetchStatus() {
     state.status = await res.json()
     renderStatusUI()
   } catch {
-    setText(el.heroLedgerSp, 'Server tidak terjangkau')
-    setText(el.heroLedgerYt, 'Server tidak terjangkau')
+    setText(el.heroLedgerSp, 'Backend tidak terjangkau')
+    setText(el.heroLedgerYt, 'Backend tidak terjangkau')
     el.navSpotify.dataset.state = 'off'
     el.navYouTube.dataset.state = 'off'
     setText(el.navSpotify.lastElementChild, 'SP: Error')
@@ -567,15 +590,13 @@ async function disconnectSpotify() {
   try {
     const res = await fetch('/auth/spotify/logout', {
       method: 'POST',
-      headers: { 'X-Requested-With': 'SpotYou-Website' },
+      headers: { 'X-Requested-With': 'Nadaloka' },
     })
     if (!res.ok) throw new Error('Logout gagal')
-    showToast('Sesi Spotify diputuskan dari server lokal.')
+    showToast('Sesi Spotify telah diputuskan.')
     clearSpotifyEmbed()
     await fetchStatus()
-    if (state.source === 'spotify') {
-      showSourceReadinessState()
-    }
+    if (state.source === 'spotify') showSourceReadinessState()
   } catch {
     showToast('Gagal memutuskan sesi Spotify.', 'error')
   }
@@ -679,7 +700,6 @@ function updateResultsHeader(heading, badgeText, badgeClass, count) {
 function createMediaElement(item, index) {
   const wrap = document.createElement('div')
   wrap.className = 'card-media'
-
   if (item.imageUrl) {
     const img = document.createElement('img')
     img.src = item.imageUrl
@@ -962,7 +982,7 @@ function showSourceReadinessState() {
         tone: 'warn',
         title: 'Integrasi Spotify belum dikonfigurasi',
         message:
-          'Isi variabel lingkungan berikut di file .env lalu restart server agar alur OAuth dan pencarian Spotify aktif.',
+          'Isi variabel lingkungan berikut di .env atau Vercel Environment Variables lalu lakukan redeploy.',
         envVars: sp.missingEnv,
         actions: [
           {
@@ -995,7 +1015,7 @@ function showSourceReadinessState() {
         tone: 'info',
         title: 'Hubungkan akun Spotify terlebih dahulu',
         message:
-          'Pencarian Spotify Web API di SpotYou-Website dijalankan lewat sesi OAuth backend (scope minimal: user-read-private).',
+          'Pencarian Spotify Web API dijalankan lewat sesi OAuth backend (scope minimal: user-read-private).',
         actions: [
           {
             label: 'Hubungkan Spotify',
@@ -1020,7 +1040,6 @@ function showSourceReadinessState() {
     return
   }
 
-  // YouTube
   updateResultsHeader(
     'Pencarian YouTube Data API',
     'YOUTUBE API',
@@ -1033,7 +1052,7 @@ function showSourceReadinessState() {
       tone: 'warn',
       title: 'Kunci YouTube Data API belum diatur',
       message:
-        'Tambahkan kunci API resmi YouTube Data API v3 pada file .env lalu restart server.',
+        'Tambahkan kunci API resmi YouTube Data API v3 pada .env atau Vercel Environment Variables lalu lakukan redeploy.',
       envVars: yt.missingEnv,
       actions: [
         {
@@ -1115,8 +1134,7 @@ async function runSearch(rawQuery) {
     const data = await res.json().catch(() => null)
 
     if (!res.ok) {
-      const errObj = (data && data.error) || {}
-      handleApiError(errObj, res.status)
+      handleApiError((data && data.error) || {}, res.status)
       return
     }
 
@@ -1125,9 +1143,9 @@ async function runSearch(rawQuery) {
     el.resultsRegion.setAttribute('aria-busy', 'false')
     showStatePanel({
       tone: 'error',
-      title: 'Gagal menghubungi server lokal',
+      title: 'Gagal menghubungi server backend',
       message:
-        'Pastikan server Node.js (npm start) sedang berjalan dan perangkat memiliki koneksi internet.',
+        'Pastikan server lokal berjalan (F5 / node server.js) atau deployment Vercel aktif dan perangkat terhubung ke internet.',
       actions: [
         { label: 'Coba Lagi', primary: true, onClick: () => runSearch(query) },
         {
@@ -1281,7 +1299,6 @@ function loadSpotifyEmbedDeck(item) {
   )
 }
 
-// YouTube IFrame Player API
 function ensureYouTubeIframeApi() {
   if (window.YT && typeof window.YT.Player === 'function') {
     state.ytApiReady = true
@@ -1290,9 +1307,7 @@ function ensureYouTubeIframeApi() {
   if (state.ytApiLoading) return
   state.ytApiLoading = true
 
-  const prev = document.getElementById('yt-iframe-api-script')
-  if (prev) return
-
+  if (document.getElementById('yt-iframe-api-script')) return
   const script = document.createElement('script')
   script.id = 'yt-iframe-api-script'
   script.src = 'https://www.youtube.com/iframe_api'
@@ -1496,8 +1511,7 @@ function bindEvents() {
 
   el.ytBtnPlay.addEventListener('click', () => {
     if (!state.ytPlayer || !state.ytPlayerReady) return
-    const ytState = state.ytPlayer.getPlayerState()
-    if (ytState === 1) {
+    if (state.ytPlayer.getPlayerState() === 1) {
       state.ytPlayer.pauseVideo()
     } else {
       state.ytPlayer.playVideo()
@@ -1542,8 +1556,11 @@ function bindEvents() {
   })
 
   el.demoModal.addEventListener('click', (event) => {
-    if (event.target === el.demoModal) {
-      if (typeof el.demoModal.close === 'function') el.demoModal.close()
+    if (
+      event.target === el.demoModal &&
+      typeof el.demoModal.close === 'function'
+    ) {
+      el.demoModal.close()
     }
   })
 }
@@ -1552,9 +1569,7 @@ function bindEvents() {
 // Inisialisasi
 // ---------------------------------------------------------------------------
 function init() {
-  el.heroArt.appendChild(
-    createArtworkSvg('SpotYou-Website-edition-01', 'youtube'),
-  )
+  el.heroArt.appendChild(createArtworkSvg('nadaloka-edition-01', 'youtube'))
   updateOfflineUI()
   bindEvents()
   setSource('demo', true)

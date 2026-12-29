@@ -6,7 +6,7 @@
       <meta name="viewport" content="width=device-width, initial-scale=1">
       <title>SpotYou — Indeks Penemuan &amp; Meja Dengar Terbuka</title>
       <meta name="description"
-         content="Antarmuka editorial lokal untuk menemukan musik lewat API resmi Spotify dan YouTube tanpa menyatukan audio secara artifisial.">
+         content="Antarmuka editorial untuk menemukan musik lewat API resmi Spotify dan YouTube tanpa menyatukan audio secara artifisial.">
       <link rel="preconnect" href="https://fonts.googleapis.com">
       <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
       <link
@@ -244,20 +244,22 @@
                   </ul>
                </div>
                <div>
-                  <h3 class="honesty-title">Konfigurasi lokal cepat</h3>
+                  <h3 class="honesty-title">Konfigurasi lokal &amp; Vercel</h3>
                   <p class="honesty-copy">
-                     Salin <code>.env.example</code> menjadi <code>.env</code>, isi kredensial resmi Anda, lalu jalankan
-                     ulang <code>npm start</code>.
-                     Pastikan membuka situs lewat <code>http://127.0.0.1:3000</code> agar cookie sesi cocok dengan
-                     <code>SPOTIFY_REDIRECT_URI</code>.
+                     Untuk lokal, salin <code>.env.example</code> menjadi <code>.env</code> lalu tekan
+                     <strong>F5</strong> di VS Code.
+                     Untuk Vercel, atur Environment Variables di dasbor proyek dan pastikan <code>APP_ORIGIN</code>
+                     serta <code>SPOTIFY_REDIRECT_URI</code> cocok dengan
+                     <code>https://spot-you-website.vercel.app</code>.
                   </p>
+                  <p class="honesty-copy" id="status-env-origin-note" style="margin-top:8px;"></p>
                </div>
             </div>
          </section>
       </main>
 
       <footer class="site-footer container">
-         <p>SpotYou — Proyek referensi lokal (HTML, CSS, JS, Node.js &amp; Express).</p>
+         <p>SpotYou — Proyek referensi (HTML, CSS, JS, Node.js &amp; Express di Vercel).</p>
          <p class="mono-tag">BUKAN SPOTIFY · BUKAN YOUTUBE MUSIC</p>
       </footer>
 
@@ -278,7 +280,6 @@
 
          <div id="deck-body" class="deck-body" hidden>
             <div class="deck-grid">
-               <!-- Dek A: YouTube Resmi -->
                <section class="deck-slot" aria-labelledby="dek-a-title">
                   <div class="deck-slot-head">
                      <div>
@@ -322,7 +323,6 @@
                   </div>
                </section>
 
-               <!-- Dek B: Spotify Resmi -->
                <section class="deck-slot" aria-labelledby="dek-b-title">
                   <div class="deck-slot-head">
                      <div>
@@ -361,7 +361,6 @@
          </div>
       </aside>
 
-      <!-- Dialog informasi untuk item Demo Lokal -->
       <dialog id="demo-modal" class="demo-modal" aria-labelledby="demo-modal-title">
          <div class="demo-modal-inner">
             <div class="demo-modal-head">

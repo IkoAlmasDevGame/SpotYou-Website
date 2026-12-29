@@ -4,7 +4,7 @@
     {
       "type": "node",
       "request": "launch",
-      "name": "Jalankan SpotYou-Website (Express)",
+      "name": "Jalankan SpotYou (Express Lokal)",
       "program": "${workspaceFolder}/server.js",
       "envFile": "${workspaceFolder}/.env",
       "cwd": "${workspaceFolder}",

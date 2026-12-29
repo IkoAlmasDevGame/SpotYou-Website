@@ -16,6 +16,7 @@ app.set('trust proxy', 1)
 // ---------------------------------------------------------------------------
 // Konfigurasi & validasi environment variable
 // ---------------------------------------------------------------------------
+const PROD_DEFAULT_ORIGIN = 'https://spot-you-website.vercel.app'
 const HOST = (process.env.HOST || '127.0.0.1').trim()
 const parsedPort = Number.parseInt(process.env.PORT || '3000', 10)
 const PORT =
@@ -29,15 +30,16 @@ const SPOTIFY_MARKET = (process.env.SPOTIFY_MARKET || '').trim().toUpperCase()
 const YOUTUBE_API_KEY = (process.env.YOUTUBE_API_KEY || '').trim()
 const RAW_SESSION_SECRET = (process.env.SESSION_SECRET || '').trim()
 
-// Untuk tes lokal tanpa SESSION_SECRET, buat kunci sementara di memori.
-// Di Vercel, SESSION_SECRET wajib diisi agar cookie bisa dibaca lintas instance serverless.
+// Lokal: buat kunci sementara bila SESSION_SECRET belum diisi.
+// Vercel: SESSION_SECRET WAJIB diisi agar cookie dapat dibuka lintas instance serverless.
 const LOCAL_FALLBACK_SECRET = !IS_VERCEL
   ? crypto.randomBytes(32).toString('hex')
   : ''
 
 function isRealEnvValue(val) {
-  if (!val) return false
-  const lower = val.toLowerCase()
+  if (!val || typeof val !== 'string') return false
+  const lower = val.trim().toLowerCase()
+  if (!lower) return false
   return !(
     lower.startsWith('isi_dengan_') ||
     lower.startsWith('your_') ||
@@ -63,20 +65,24 @@ function resolveAppOrigin() {
       console.warn('[WARN] APP_ORIGIN tidak valid, menggunakan fallback.')
     }
   }
+
   const redirectConfigured = (process.env.SPOTIFY_REDIRECT_URI || '').trim()
   if (isRealEnvValue(redirectConfigured)) {
     try {
       return new URL(redirectConfigured).origin
     } catch {
-      // lanjut ke fallback
+      // lanjut ke fallback berikutnya
     }
   }
+
   if (process.env.VERCEL_PROJECT_PRODUCTION_URL) {
     return `https://${process.env.VERCEL_PROJECT_PRODUCTION_URL.trim()}`
   }
-  if (process.env.VERCEL_URL) {
-    return `https://${process.env.VERCEL_URL.trim()}`
+
+  if (IS_VERCEL) {
+    return PROD_DEFAULT_ORIGIN
   }
+
   return `http://${HOST}:${PORT}`
 }
 
@@ -90,16 +96,16 @@ const SPOTIFY_REDIRECT_URI = isRealEnvValue(
   ? process.env.SPOTIFY_REDIRECT_URI.trim()
   : `${APP_ORIGIN}/auth/spotify/callback`
 
-// Scope Spotify sengaja minimal (tanpa token streaming di sisi browser).
+// Scope Spotify minimal (tidak mengirim access_token ke sisi klien)
 const SPOTIFY_SCOPES = ['user-read-private']
 const SPOTIFY_AUTHORIZE_URL = 'https://accounts.spotify.com/authorize'
 const SPOTIFY_TOKEN_URL = 'https://accounts.spotify.com/api/token'
 const SPOTIFY_API_BASE = 'https://api.spotify.com/v1'
 const YOUTUBE_API_BASE = 'https://www.googleapis.com/youtube/v3'
 
-const COOKIE_SPOTIFY_SESSION = 'SpotYou-Website_sp'
-const COOKIE_SPOTIFY_EXPIRED = 'SpotYou-Website_sp_exp'
-const COOKIE_OAUTH_STATE = 'SpotYou-Website_oauth_state'
+const COOKIE_SPOTIFY_SESSION = 'spotyou-website_sp'
+const COOKIE_SPOTIFY_EXPIRED = 'spotyou-website_sp_exp'
+const COOKIE_OAUTH_STATE = 'spotyou-website_oauth_state'
 const SESSION_TTL_SEC = 7 * 24 * 60 * 60
 const OAUTH_STATE_TTL_SEC = 10 * 60
 const UPSTREAM_TIMEOUT_MS = 10_000
@@ -135,8 +141,14 @@ function isYouTubeConfigured() {
   return getMissingYouTubeEnv().length === 0
 }
 
+function getRequestHost(req) {
+  const forwarded = req.get('x-forwarded-host')
+  const raw = (forwarded || req.get('host') || '').split(',')[0].trim()
+  return raw.toLowerCase()
+}
+
 // ---------------------------------------------------------------------------
-// Error khusus agar status UI selalu akurat
+// Error khusus agar status UI selalu jelas
 // ---------------------------------------------------------------------------
 class AppError extends Error {
   constructor(status, code, message, extra = {}) {
@@ -148,7 +160,7 @@ class AppError extends Error {
 }
 
 // ---------------------------------------------------------------------------
-// Cookie terenkripsi AES-256-GCM (stateless & aman untuk Vercel Serverless)
+// Sesi cookie terenkripsi AES-256-GCM (stateless untuk Vercel Serverless)
 // ---------------------------------------------------------------------------
 function parseCookies(cookieHeader) {
   const cookies = {}
@@ -233,7 +245,7 @@ function getSessionFromReq(req) {
 
 function saveSpotifySession(res, spotifyData) {
   let sealed = sealPayload(spotifyData)
-  // Batas aman cookie browser ~4096 byte; jika terlalu besar, hilangkan profil opsional.
+  // Batas aman cookie browser ~4 KB; buang profil opsional bila payload mendekati batas.
   if (sealed && sealed.length > 3600) {
     sealed = sealPayload({
       accessToken: spotifyData.accessToken,
@@ -247,7 +259,7 @@ function saveSpotifySession(res, spotifyData) {
     throw new AppError(
       500,
       'SESSION_COOKIE_ERROR',
-      'Gagal menyimpan sesi terenkripsi. Pastikan SESSION_SECRET telah diatur di environment variable.',
+      'Gagal menyimpan sesi terenkripsi. Pastikan SESSION_SECRET telah diatur di Vercel Environment Variables.',
     )
   }
   appendCookie(res, COOKIE_SPOTIFY_SESSION, sealed, SESSION_TTL_SEC)
@@ -268,7 +280,7 @@ function safeTimingEqual(a, b) {
 }
 
 // ---------------------------------------------------------------------------
-// Pembatas laju ringan (best-effort per instance di serverless Vercel)
+// Rate limit ringan (best-effort per instance di serverless Vercel)
 // ---------------------------------------------------------------------------
 const rateBuckets = new Map()
 const RATE_LIMIT_WINDOW_MS = 60_000
@@ -311,7 +323,7 @@ if (!IS_VERCEL) {
 }
 
 // ---------------------------------------------------------------------------
-// Header keamanan & static files lokal (di Vercel file public/ dilayani CDN)
+// Header keamanan & static files lokal (di Vercel public/ dilayani CDN)
 // ---------------------------------------------------------------------------
 app.use((req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff')
@@ -328,7 +340,7 @@ app.use((req, res, next) => {
       "script-src 'self' https://www.youtube.com https://s.ytimg.com",
       "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
       "font-src 'self' https://fonts.gstatic.com data:",
-      "img-src 'self' data: https://i.ytimg.com https://yt3.ggpht.com https://i.scdn.co https://mosaic.scdn.co https://image-cdn-ak.spotifycdn.com https://image-cdn-fa.spotifycdn.com",
+      "img-src 'self' data: https://i.ytimg.com https://yt3.ggpht.com https://*.scdn.co https://*.spotifycdn.com",
       'frame-src https://www.youtube.com https://www.youtube-nocookie.com https://open.spotify.com',
       "connect-src 'self'",
       "object-src 'none'",
@@ -423,12 +435,19 @@ function parseIsoDurationMs(iso) {
   return (hours * 3600 + minutes * 60 + seconds) * 1000
 }
 
-function safeHttpsUrl(urlStr, allowedHosts) {
+function isAllowedHost(hostname, allowedHosts, allowedSuffixes = []) {
+  const host = hostname.toLowerCase()
+  if (allowedHosts.includes(host)) return true
+  return allowedSuffixes.some((suffix) => host.endsWith(`.${suffix}`))
+}
+
+function safeHttpsUrl(urlStr, allowedHosts, allowedSuffixes = []) {
   if (typeof urlStr !== 'string') return null
   try {
     const parsed = new URL(urlStr)
     if (parsed.protocol !== 'https:') return null
-    if (!allowedHosts.includes(parsed.hostname)) return null
+    if (!isAllowedHost(parsed.hostname, allowedHosts, allowedSuffixes))
+      return null
     return parsed.toString()
   } catch {
     return null
@@ -581,8 +600,8 @@ app.get('/auth/spotify/login', (req, res) => {
     return redirectWithAuthError(res, 'spotify_not_configured')
   }
 
-  // Pastikan login berjalan di origin yang sama dengan SPOTIFY_REDIRECT_URI
-  const reqHost = (req.get('host') || '').toLowerCase()
+  // Pastikan cookie OAuth state diset pada origin yang persis sama dengan Redirect URI
+  const reqHost = getRequestHost(req)
   if (reqHost && reqHost !== APP_ORIGIN_URL.host.toLowerCase()) {
     return res.redirect(`${APP_ORIGIN}/auth/spotify/login`)
   }
@@ -592,6 +611,9 @@ app.get('/auth/spotify/login', (req, res) => {
     state,
     exp: Date.now() + OAUTH_STATE_TTL_SEC * 1000,
   })
+  if (!sealedState) {
+    return redirectWithAuthError(res, 'spotify_not_configured')
+  }
   appendCookie(res, COOKIE_OAUTH_STATE, sealedState, OAUTH_STATE_TTL_SEC)
 
   const params = new URLSearchParams({
@@ -673,7 +695,7 @@ app.post('/auth/spotify/logout', (req, res) => {
       },
     })
   }
-  if (!origin && xhr !== 'SpotYou-Website') {
+  if (!origin && xhr !== 'spotyou-website') {
     return res.status(403).json({
       error: {
         code: 'INVALID_REQUEST',
@@ -689,8 +711,25 @@ app.post('/auth/spotify/logout', (req, res) => {
 })
 
 // ---------------------------------------------------------------------------
-// Endpoint Status Koneksi (aman, tidak pernah memaparkan rahasia/token)
+// Endpoint Kesehatan & Status Koneksi (aman, tanpa memaparkan rahasia/token)
 // ---------------------------------------------------------------------------
+app.get('/api/health', (req, res) => {
+  const missingSpotify = getMissingSpotifyEnv()
+  const missingYouTube = getMissingYouTubeEnv()
+  return res.json({
+    ok: true,
+    runtime: IS_VERCEL ? 'vercel' : 'local',
+    nodeVersion: process.version,
+    appOrigin: APP_ORIGIN,
+    spotifyConfigured: missingSpotify.length === 0,
+    spotifyMissingEnv: missingSpotify,
+    spotifyRedirectUri: SPOTIFY_REDIRECT_URI,
+    youtubeConfigured: missingYouTube.length === 0,
+    youtubeMissingEnv: missingYouTube,
+    timestamp: new Date().toISOString(),
+  })
+})
+
 app.get('/api/status', (req, res) => {
   const session = getSessionFromReq(req)
   const missingSpotify = getMissingSpotifyEnv()
@@ -702,6 +741,7 @@ app.get('/api/status', (req, res) => {
 
   return res.json({
     serverTime: new Date().toISOString(),
+    runtime: IS_VERCEL ? 'vercel' : 'local',
     appOrigin: APP_ORIGIN,
     spotify: {
       configured: missingSpotify.length === 0,
@@ -735,12 +775,11 @@ function normalizeSpotifyItem(item, type) {
         : []
   const imageUrl =
     images.length > 0
-      ? safeHttpsUrl(images[0].url, [
-          'i.scdn.co',
-          'mosaic.scdn.co',
-          'image-cdn-ak.spotifycdn.com',
-          'image-cdn-fa.spotifycdn.com',
-        ])
+      ? safeHttpsUrl(
+          images[0].url,
+          ['i.scdn.co', 'mosaic.scdn.co'],
+          ['scdn.co', 'spotifycdn.com'],
+        )
       : null
   const externalUrl = safeHttpsUrl(
     item.external_urls && item.external_urls.spotify,
