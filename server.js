@@ -30,8 +30,23 @@ const SPOTIFY_MARKET = (process.env.SPOTIFY_MARKET || '').trim().toUpperCase()
 const YOUTUBE_API_KEY = (process.env.YOUTUBE_API_KEY || '').trim()
 const RAW_SESSION_SECRET = (process.env.SESSION_SECRET || '').trim()
 
+function parseBooleanEnv(value, defaultValue = true) {
+  if (typeof value !== 'string' || !value.trim()) return defaultValue
+  const normalized = value.trim().toLowerCase()
+  if (['false', '0', 'no', 'off'].includes(normalized)) return false
+  if (['true', '1', 'yes', 'on'].includes(normalized)) return true
+  return defaultValue
+}
+
+// Aktif secara default agar pengunjung tanpa login OAuth bisa mencari katalog publik.
+// Set SPOTIFY_ALLOW_PUBLIC_SEARCH=false untuk mewajibkan login OAuth.
+const SPOTIFY_ALLOW_PUBLIC_SEARCH = parseBooleanEnv(
+  process.env.SPOTIFY_ALLOW_PUBLIC_SEARCH,
+  true,
+)
+
 // Lokal: buat kunci sementara bila SESSION_SECRET belum diisi.
-// Vercel: SESSION_SECRET WAJIB diisi agar cookie dapat dibuka lintas instance serverless.
+// Vercel: SESSION_SECRET WAJIB diisi agar cookie OAuth dapat dibuka lintas instance serverless.
 const LOCAL_FALLBACK_SECRET = !IS_VERCEL
   ? crypto.randomBytes(32).toString('hex')
   : ''
@@ -103,18 +118,25 @@ const SPOTIFY_TOKEN_URL = 'https://accounts.spotify.com/api/token'
 const SPOTIFY_API_BASE = 'https://api.spotify.com/v1'
 const YOUTUBE_API_BASE = 'https://www.googleapis.com/youtube/v3'
 
-const COOKIE_SPOTIFY_SESSION = 'spotyou-website_sp'
-const COOKIE_SPOTIFY_EXPIRED = 'spotyou-website_sp_exp'
-const COOKIE_OAUTH_STATE = 'spotyou-website_oauth_state'
+const COOKIE_SPOTIFY_SESSION = 'nadaloka_sp'
+const COOKIE_SPOTIFY_EXPIRED = 'nadaloka_sp_exp'
+const COOKIE_OAUTH_STATE = 'nadaloka_oauth_state'
 const SESSION_TTL_SEC = 7 * 24 * 60 * 60
 const OAUTH_STATE_TTL_SEC = 10 * 60
 const UPSTREAM_TIMEOUT_MS = 10_000
+const TOKEN_EXPIRY_SKEW_MS = 60_000
 
-function getMissingSpotifyEnv() {
+// Memisahkan syarat kredensial dasar (Client Credentials) dari syarat penuh OAuth pengguna
+function getMissingSpotifyCredentials() {
   const missing = []
   if (!isRealEnvValue(SPOTIFY_CLIENT_ID)) missing.push('SPOTIFY_CLIENT_ID')
   if (!isRealEnvValue(SPOTIFY_CLIENT_SECRET))
     missing.push('SPOTIFY_CLIENT_SECRET')
+  return missing
+}
+
+function getMissingSpotifyOAuthEnv() {
+  const missing = getMissingSpotifyCredentials()
   if (IS_VERCEL && !isRealEnvValue(RAW_SESSION_SECRET))
     missing.push('SESSION_SECRET')
   try {
@@ -133,8 +155,18 @@ function getMissingYouTubeEnv() {
   return missing
 }
 
+function isSpotifyPublicSearchReady() {
+  return (
+    SPOTIFY_ALLOW_PUBLIC_SEARCH && getMissingSpotifyCredentials().length === 0
+  )
+}
+
+function isSpotifyOAuthReady() {
+  return getMissingSpotifyOAuthEnv().length === 0
+}
+
 function isSpotifyConfigured() {
-  return getMissingSpotifyEnv().length === 0
+  return isSpotifyPublicSearchReady() || isSpotifyOAuthReady()
 }
 
 function isYouTubeConfigured() {
@@ -472,7 +504,102 @@ function getSpotifyBasicAuthHeader() {
 }
 
 // ---------------------------------------------------------------------------
-// OAuth Spotify & penyegaran token sisi server
+// Token Aplikasi Spotify (Client Credentials Flow — HANYA sisi server)
+// ---------------------------------------------------------------------------
+// Cache di memori per instance Node/serverless (tidak pernah masuk cookie/response).
+let appTokenCache = {
+  accessToken: null,
+  expiresAt: 0,
+}
+let appTokenInFlight = null
+
+function clearSpotifyAppTokenCache() {
+  appTokenCache = { accessToken: null, expiresAt: 0 }
+}
+
+async function fetchSpotifyClientCredentialsToken(forceRefresh = false) {
+  if (!isSpotifyPublicSearchReady()) {
+    const missing = getMissingSpotifyCredentials()
+    if (missing.length > 0) {
+      throw new AppError(
+        503,
+        'SPOTIFY_NOT_CONFIGURED',
+        'SPOTIFY_CLIENT_ID atau SPOTIFY_CLIENT_SECRET belum diatur pada environment variable server.',
+        { missingEnv: missing },
+      )
+    }
+    throw new AppError(
+      403,
+      'SPOTIFY_PUBLIC_DISABLED',
+      'Pencarian katalog Spotify publik (Client Credentials) dinonaktifkan oleh konfigurasi server.',
+    )
+  }
+
+  const now = Date.now()
+  if (
+    !forceRefresh &&
+    appTokenCache.accessToken &&
+    now < appTokenCache.expiresAt - TOKEN_EXPIRY_SKEW_MS
+  ) {
+    return appTokenCache.accessToken
+  }
+
+  // Deduplikasi permintaan paralel agar tidak memanggil /api/token berkali-kali saat cold start
+  if (!forceRefresh && appTokenInFlight) {
+    return appTokenInFlight
+  }
+
+  const promise = (async () => {
+    const body = new URLSearchParams({ grant_type: 'client_credentials' })
+    const response = await fetchUpstream(SPOTIFY_TOKEN_URL, {
+      method: 'POST',
+      headers: {
+        Authorization: getSpotifyBasicAuthHeader(),
+        'Content-Type': 'application/x-www-form-urlencoded',
+      },
+      body: body.toString(),
+    })
+
+    const data = await safeJson(response)
+    if (response.status === 429) {
+      const retryAfter = response.headers.get('retry-after')
+      throw new AppError(
+        429,
+        'RATE_LIMITED',
+        retryAfter
+          ? `Batas permintaan token Spotify tercapai. Coba lagi dalam ${retryAfter} detik.`
+          : 'Batas permintaan token Spotify tercapai sementara. Coba lagi sebentar lagi.',
+      )
+    }
+    if (!response.ok || !data || !data.access_token) {
+      clearSpotifyAppTokenCache()
+      throw new AppError(
+        502,
+        'SPOTIFY_APP_TOKEN_FAILED',
+        'Gagal memperoleh token Client Credentials Spotify. Periksa SPOTIFY_CLIENT_ID dan SPOTIFY_CLIENT_SECRET.',
+      )
+    }
+
+    const expiresInSec = Number(data.expires_in) || 3600
+    appTokenCache = {
+      accessToken: data.access_token,
+      expiresAt: Date.now() + expiresInSec * 1000,
+    }
+    return appTokenCache.accessToken
+  })()
+
+  appTokenInFlight = promise
+  try {
+    return await promise
+  } finally {
+    if (appTokenInFlight === promise) {
+      appTokenInFlight = null
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// OAuth Spotify & penyegaran token sisi server (Authorization Code Flow)
 // ---------------------------------------------------------------------------
 async function exchangeSpotifyCode(code) {
   const body = new URLSearchParams({
@@ -567,10 +694,91 @@ async function getValidSpotifyAccessToken(res, session) {
     )
   }
 
-  if (Date.now() < session.spotify.expiresAt - 60_000) {
+  if (Date.now() < session.spotify.expiresAt - TOKEN_EXPIRY_SKEW_MS) {
     return session.spotify.accessToken
   }
   return refreshSpotifyToken(res, session)
+}
+
+// Menentukan token yang dipakai saat pencarian katalog Spotify:
+// authMode='oauth'  -> wajib token OAuth pengguna
+// authMode='public' -> wajib Client Credentials
+// authMode='auto'   -> utamakan OAuth pengguna; fallback ke Client Credentials bila belum login / sesi habis
+async function resolveSpotifySearchAuth(res, session, preference = 'auto') {
+  if (preference === 'public') {
+    const accessToken = await fetchSpotifyClientCredentialsToken()
+    return {
+      accessToken,
+      authMode: 'client_credentials',
+      oauthExpiredNotice: false,
+    }
+  }
+
+  if (preference === 'oauth') {
+    if (!isSpotifyOAuthReady()) {
+      throw new AppError(
+        503,
+        'SPOTIFY_NOT_CONFIGURED',
+        'Konfigurasi OAuth Spotify belum lengkap pada environment variable server.',
+        { missingEnv: getMissingSpotifyOAuthEnv() },
+      )
+    }
+    const accessToken = await getValidSpotifyAccessToken(res, session)
+    return { accessToken, authMode: 'oauth', oauthExpiredNotice: false }
+  }
+
+  // preference === 'auto'
+  if (session.spotify && isSpotifyOAuthReady()) {
+    try {
+      const accessToken = await getValidSpotifyAccessToken(res, session)
+      return { accessToken, authMode: 'oauth', oauthExpiredNotice: false }
+    } catch (err) {
+      if (
+        err instanceof AppError &&
+        err.code === 'SPOTIFY_TOKEN_EXPIRED' &&
+        isSpotifyPublicSearchReady()
+      ) {
+        const accessToken = await fetchSpotifyClientCredentialsToken()
+        return {
+          accessToken,
+          authMode: 'client_credentials',
+          oauthExpiredNotice: true,
+        }
+      }
+      throw err
+    }
+  }
+
+  if (isSpotifyPublicSearchReady()) {
+    const accessToken = await fetchSpotifyClientCredentialsToken()
+    return {
+      accessToken,
+      authMode: 'client_credentials',
+      oauthExpiredNotice: Boolean(session.spotifyTokenExpired),
+    }
+  }
+
+  if (isSpotifyOAuthReady()) {
+    if (session.spotifyTokenExpired) {
+      throw new AppError(
+        401,
+        'SPOTIFY_TOKEN_EXPIRED',
+        'Sesi Spotify Anda telah kedaluwarsa. Hubungkan ulang akun untuk melanjutkan.',
+      )
+    }
+    throw new AppError(
+      401,
+      'SPOTIFY_NOT_CONNECTED',
+      'Akun Spotify belum terhubung dan pencarian katalog publik dinonaktifkan.',
+    )
+  }
+
+  throw new AppError(
+    503,
+    'SPOTIFY_NOT_CONFIGURED',
+    'Integrasi Spotify belum dikonfigurasi pada environment variable server.',
+    { missingEnv: getMissingSpotifyCredentials() },
+  )
 }
 
 async function fetchSpotifyProfile(accessToken) {
@@ -596,7 +804,7 @@ function redirectWithAuthError(res, code) {
 
 // Endpoint awal alur OAuth Spotify
 app.get('/auth/spotify/login', (req, res) => {
-  if (!isSpotifyConfigured()) {
+  if (!isSpotifyOAuthReady()) {
     return redirectWithAuthError(res, 'spotify_not_configured')
   }
 
@@ -630,7 +838,7 @@ app.get('/auth/spotify/login', (req, res) => {
 
 // Endpoint callback OAuth Spotify
 app.get('/auth/spotify/callback', async (req, res) => {
-  if (!isSpotifyConfigured()) {
+  if (!isSpotifyOAuthReady()) {
     return redirectWithAuthError(res, 'spotify_not_configured')
   }
 
@@ -683,7 +891,7 @@ app.get('/auth/spotify/callback', async (req, res) => {
   }
 })
 
-// Logout menghapus seluruh cookie sesi Spotify
+// Logout menghapus seluruh cookie sesi Spotify (tidak memengaruhi pencarian publik bila aktif)
 app.post('/auth/spotify/logout', (req, res) => {
   const origin = req.get('origin')
   const xhr = req.get('x-requested-with')
@@ -695,7 +903,7 @@ app.post('/auth/spotify/logout', (req, res) => {
       },
     })
   }
-  if (!origin && xhr !== 'spotyou-website') {
+  if (!origin && xhr !== 'Nadaloka') {
     return res.status(403).json({
       error: {
         code: 'INVALID_REQUEST',
@@ -714,16 +922,23 @@ app.post('/auth/spotify/logout', (req, res) => {
 // Endpoint Kesehatan & Status Koneksi (aman, tanpa memaparkan rahasia/token)
 // ---------------------------------------------------------------------------
 app.get('/api/health', (req, res) => {
-  const missingSpotify = getMissingSpotifyEnv()
+  const missingCreds = getMissingSpotifyCredentials()
+  const missingOAuth = getMissingSpotifyOAuthEnv()
   const missingYouTube = getMissingYouTubeEnv()
   return res.json({
     ok: true,
     runtime: IS_VERCEL ? 'vercel' : 'local',
     nodeVersion: process.version,
     appOrigin: APP_ORIGIN,
-    spotifyConfigured: missingSpotify.length === 0,
-    spotifyMissingEnv: missingSpotify,
+    spotifyConfigured: isSpotifyConfigured(),
+    spotifyPublicSearchEnabled: SPOTIFY_ALLOW_PUBLIC_SEARCH,
+    spotifyPublicSearchReady: isSpotifyPublicSearchReady(),
+    spotifyOAuthConfigured: isSpotifyOAuthReady(),
+    spotifyCredentialsMissingEnv: missingCreds,
+    spotifyOAuthMissingEnv: missingOAuth,
+    spotifyMissingEnv: missingOAuth,
     spotifyRedirectUri: SPOTIFY_REDIRECT_URI,
+    spotifyMarket: /^[A-Z]{2}$/.test(SPOTIFY_MARKET) ? SPOTIFY_MARKET : null,
     youtubeConfigured: missingYouTube.length === 0,
     youtubeMissingEnv: missingYouTube,
     timestamp: new Date().toISOString(),
@@ -732,10 +947,13 @@ app.get('/api/health', (req, res) => {
 
 app.get('/api/status', (req, res) => {
   const session = getSessionFromReq(req)
-  const missingSpotify = getMissingSpotifyEnv()
+  const missingCreds = getMissingSpotifyCredentials()
+  const missingOAuth = getMissingSpotifyOAuthEnv()
   const missingYouTube = getMissingYouTubeEnv()
+  const oauthReady = missingOAuth.length === 0
+  const publicReady = isSpotifyPublicSearchReady()
 
-  const connected = Boolean(session.spotify && missingSpotify.length === 0)
+  const connected = Boolean(session.spotify && oauthReady)
   const profile =
     connected && session.spotify ? session.spotify.profile || null : null
 
@@ -744,8 +962,19 @@ app.get('/api/status', (req, res) => {
     runtime: IS_VERCEL ? 'vercel' : 'local',
     appOrigin: APP_ORIGIN,
     spotify: {
-      configured: missingSpotify.length === 0,
-      missingEnv: missingSpotify,
+      configured: publicReady || oauthReady,
+      oauthConfigured: oauthReady,
+      publicSearchEnabled: SPOTIFY_ALLOW_PUBLIC_SEARCH,
+      publicSearchReady: publicReady,
+      defaultSearchMode: connected
+        ? 'oauth'
+        : publicReady
+          ? 'client_credentials'
+          : 'none',
+      market: /^[A-Z]{2}$/.test(SPOTIFY_MARKET) ? SPOTIFY_MARKET : null,
+      credentialsMissingEnv: missingCreds,
+      oauthMissingEnv: missingOAuth,
+      missingEnv: publicReady ? missingOAuth : missingCreds,
       connected,
       tokenExpired: Boolean(session.spotifyTokenExpired && !connected),
       redirectUri: SPOTIFY_REDIRECT_URI,
@@ -760,7 +989,7 @@ app.get('/api/status', (req, res) => {
 })
 
 // ---------------------------------------------------------------------------
-// Pencarian Spotify melalui backend (Web API v1)
+// Pencarian Spotify melalui backend (OAuth atau Client Credentials Flow)
 // ---------------------------------------------------------------------------
 function normalizeSpotifyItem(item, type) {
   if (!item || !isValidSpotifyId(item.id)) return null
@@ -893,24 +1122,20 @@ function normalizeSpotifyItem(item, type) {
 
 app.get('/api/spotify/search', checkRateLimit, async (req, res, next) => {
   try {
-    const missing = getMissingSpotifyEnv()
-    if (missing.length > 0) {
-      throw new AppError(
-        503,
-        'SPOTIFY_NOT_CONFIGURED',
-        'Integrasi Spotify belum dikonfigurasi pada environment variable server.',
-        { missingEnv: missing },
-      )
-    }
-
     const q = validateSearchQuery(req.query.q)
     const allowedTypes = ['track', 'album', 'artist']
     const type = allowedTypes.includes(req.query.type)
       ? req.query.type
       : 'track'
+    const authPreference =
+      req.query.authMode === 'oauth'
+        ? 'oauth'
+        : req.query.authMode === 'public'
+          ? 'public'
+          : 'auto'
 
     const session = getSessionFromReq(req)
-    let accessToken = await getValidSpotifyAccessToken(res, session)
+    const auth = await resolveSpotifySearchAuth(res, session, authPreference)
 
     const buildUrl = () => {
       const params = new URLSearchParams({
@@ -924,42 +1149,74 @@ app.get('/api/spotify/search', checkRateLimit, async (req, res, next) => {
       return `${SPOTIFY_API_BASE}/search?${params.toString()}`
     }
 
-    let response = await fetchUpstream(buildUrl(), {
-      headers: { Authorization: `Bearer ${accessToken}` },
-    })
-
-    if (
-      response.status === 401 &&
-      session.spotify &&
-      session.spotify.refreshToken
-    ) {
-      accessToken = await refreshSpotifyToken(res, session)
-      response = await fetchUpstream(buildUrl(), {
-        headers: { Authorization: `Bearer ${accessToken}` },
+    const callSearch = (token) =>
+      fetchUpstream(buildUrl(), {
+        headers: { Authorization: `Bearer ${token}` },
       })
+
+    let response = await callSearch(auth.accessToken)
+
+    // Retry satu kali bila token ditolak karena kedaluwarsa / dirotasi
+    if (response.status === 401) {
+      if (auth.authMode === 'oauth') {
+        try {
+          const refreshedToken = await refreshSpotifyToken(res, session)
+          response = await callSearch(refreshedToken)
+        } catch (err) {
+          if (
+            err instanceof AppError &&
+            err.code === 'SPOTIFY_TOKEN_EXPIRED' &&
+            authPreference === 'auto' &&
+            isSpotifyPublicSearchReady()
+          ) {
+            auth.authMode = 'client_credentials'
+            auth.oauthExpiredNotice = true
+            const appToken = await fetchSpotifyClientCredentialsToken()
+            response = await callSearch(appToken)
+          } else {
+            throw err
+          }
+        }
+      } else {
+        clearSpotifyAppTokenCache()
+        const freshAppToken = await fetchSpotifyClientCredentialsToken(true)
+        response = await callSearch(freshAppToken)
+      }
     }
 
     const data = await safeJson(response)
     if (response.status === 401) {
-      markSpotifyExpired(res)
+      if (auth.authMode === 'oauth') {
+        markSpotifyExpired(res)
+        throw new AppError(
+          401,
+          'SPOTIFY_TOKEN_EXPIRED',
+          'Token Spotify tidak valid atau kedaluwarsa. Hubungkan ulang akun Spotify.',
+        )
+      }
       throw new AppError(
-        401,
-        'SPOTIFY_TOKEN_EXPIRED',
-        'Token Spotify tidak valid atau kedaluwarsa. Hubungkan ulang akun Spotify.',
+        502,
+        'SPOTIFY_APP_TOKEN_REJECTED',
+        'Token aplikasi Spotify ditolak. Periksa kembali SPOTIFY_CLIENT_ID dan SPOTIFY_CLIENT_SECRET.',
       )
     }
     if (response.status === 429) {
+      const retryAfter = response.headers.get('retry-after')
       throw new AppError(
         429,
         'RATE_LIMITED',
-        'Batas permintaan Spotify tercapai sementara. Coba lagi sebentar lagi.',
+        retryAfter
+          ? `Batas permintaan Spotify tercapai sementara. Coba lagi dalam ${retryAfter} detik.`
+          : 'Batas permintaan Spotify tercapai sementara. Coba lagi sebentar lagi.',
       )
     }
     if (response.status === 403) {
       throw new AppError(
         403,
         'SPOTIFY_FORBIDDEN',
-        'Spotify menolak akses. Pastikan akun Anda terdaftar pada daftar pengguna Development Mode di Dashboard Spotify.',
+        auth.authMode === 'client_credentials'
+          ? 'Spotify menolak permintaan katalog publik (HTTP 403). Periksa status aplikasi dan batasan Development Mode di Spotify Dashboard.'
+          : 'Spotify menolak akses (HTTP 403). Pastikan akun Anda terdaftar pada daftar pengguna Development Mode di Dashboard Spotify.',
       )
     }
     if (!response.ok || !data) {
@@ -981,6 +1238,9 @@ app.get('/api/spotify/search', checkRateLimit, async (req, res, next) => {
 
     return res.json({
       source: 'spotify',
+      authMode: auth.authMode,
+      oauthExpiredNotice: auth.oauthExpiredNotice,
+      market: /^[A-Z]{2}$/.test(SPOTIFY_MARKET) ? SPOTIFY_MARKET : null,
       query: q,
       type,
       items,
@@ -1177,12 +1437,25 @@ app.use((err, req, res, next) => {
 // Jalankan HTTP server hanya saat dieksekusi langsung (lokal / VS Code F5)
 if (require.main === module) {
   app.listen(PORT, HOST, () => {
-    console.log(`\nSpotYou-Website berjalan di ${APP_ORIGIN}`)
+    console.log(`\nNADALOKA berjalan di ${APP_ORIGIN}`)
     console.log(
-      `Spotify API : ${isSpotifyConfigured() ? 'Terkonfigurasi' : 'Belum diatur (' + getMissingSpotifyEnv().join(', ') + ')'}`,
+      `Spotify Publik (Client Credentials) : ${
+        isSpotifyPublicSearchReady()
+          ? 'Aktif'
+          : SPOTIFY_ALLOW_PUBLIC_SEARCH
+            ? 'Belum diatur (' + getMissingSpotifyCredentials().join(', ') + ')'
+            : 'Dinonaktifkan (SPOTIFY_ALLOW_PUBLIC_SEARCH=false)'
+      }`,
     )
     console.log(
-      `YouTube API : ${isYouTubeConfigured() ? 'Terkonfigurasi' : 'Belum diatur (' + getMissingYouTubeEnv().join(', ') + ')'}`,
+      `Spotify OAuth Pengguna              : ${
+        isSpotifyOAuthReady()
+          ? 'Siap OAuth'
+          : 'Belum diatur (' + getMissingSpotifyOAuthEnv().join(', ') + ')'
+      }`,
+    )
+    console.log(
+      `YouTube API                         : ${isYouTubeConfigured() ? 'Terkonfigurasi' : 'Belum diatur (' + getMissingYouTubeEnv().join(', ') + ')'}`,
     )
     if (!isRealEnvValue(RAW_SESSION_SECRET)) {
       console.log(
